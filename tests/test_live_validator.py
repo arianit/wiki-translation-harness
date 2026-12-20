@@ -90,6 +90,25 @@ def test_unexpanded_template_locates_template_syntax_not_prose_word():
     assert issues[0].snippet == "{{'\"}} template."
 
 
+@pytest.mark.parametrize(
+    "template_name",
+    ["Scales of temperature", "Meteorological variables", "SI base quantities"],
+)
+def test_missing_english_navbox_is_reported(template_name):
+    """English navboxes without a target-wiki equivalent must be caught too."""
+    source_text = f"Article ending.\n{{{{{template_name}}}}}\n"
+    parse_result = {
+        "text": "<p>Article ending.</p>",
+        "templates": [
+            {"ns": 10, "title": f"Stampa:{template_name}", "exists": False}
+        ],
+    }
+    issues = find_live_issues(parse_result, source_text=source_text)
+    assert len(issues) == 1
+    assert issues[0].kind == "unexpanded_template"
+    assert issues[0].line_number == 2
+
+
 
 def test_known_harmless_missing_dependency_module_not_flagged():
     """Moduli:WikidataIB/i18n is confirmed missing on sq.wikipedia but is
@@ -125,6 +144,22 @@ def test_country_data_leak_detected_once_not_per_html_occurrence():
     leak_issues = [i for i in issues if i.kind == "country_data_leak"]
     assert len(leak_issues) == 1
     assert "NonExistentCountryXYZ" in leak_issues[0].message
+
+
+def test_article_redlink_detected_from_rendered_new_anchor():
+    parse_result = {
+        "text": (
+            '<p>Një <a href="/w/index.php?title=Faqe_e_munguar&amp;action=edit&amp;redlink=1" '
+            'class="new" title="Faqe e munguar (nuk ekziston)">Faqe e munguar</a>.</p>'
+        ),
+        "templates": [],
+    }
+    issues = find_live_issues(parse_result, source_text="Një [[Faqe e munguar]].")
+    assert len(issues) == 1
+    assert issues[0].kind == "redlink"
+    assert issues[0].severity == "warning"
+    assert issues[0].line_number == 1
+    assert "Faqe e munguar" in issues[0].message
 
 
 def test_clean_render_has_no_issues():
@@ -165,3 +200,26 @@ async def test_parse_wikitext_and_validate_wikitext_live_end_to_end():
     assert "unexpanded_template" in kinds
 
 
+
+
+def test_rendered_ill_fallback_is_not_a_missing_direct_link():
+    result = {
+        "text": '<a href="/w/index.php?title=Mokum&amp;redlink=1" class="new">Mokum</a>',
+    }
+    assert find_live_issues(result, source_text="{{ill|Mokum|en|Mokum}}") == []
+
+
+def test_plain_template_error_detected_and_hidden_harv_error_ignored():
+    parse_result = {
+        "text": (
+            '<div class="mw-parser-output"><td><strong class="error">Error: Invalid Gini value</strong></td>'
+            '<p><strong class="error">Gabim shprehjeje: Operator i papritur &lt;</strong></p>'
+            '<span class="error harv-error" style="display: none; font-size:100%"> Gabim me stampën sfn: '
+            "nuk ka shënjestrim: CITEREFNobody1999</span></div>"
+        ),
+        "templates": [],
+    }
+    issues = find_live_issues(parse_result, source_text="| Gini = 27,6\n{{As of|qershor 2023}}")
+    assert [i.kind for i in issues] == ["template_error", "template_error"]
+    assert "Invalid Gini value" in issues[0].message
+    assert all(i.severity == "error" for i in issues)

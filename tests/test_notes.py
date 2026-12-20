@@ -100,3 +100,11 @@ def test_uses_implicit_note_group():
     assert uses_implicit_note_group("==Notes==\n{{notelist}}")
     assert not uses_implicit_note_group("A.{{efn|group=note|Note.}}\n{{notelist|group=note}}")
     assert not uses_implicit_note_group("Plain prose.")
+
+
+def test_notefoot_becomes_note_group_reflist():
+    from wiki_translation_harness.notes import normalize_notelist_aliases
+
+    out, n = normalize_notelist_aliases("x{{NoteTag|a}}\n== Notes ==\n{{NoteFoot}}\n{{Nlist}}\n")
+    assert out == "x{{NoteTag|a}}\n== Notes ==\n{{Reflist|group=note}}\n{{notelist}}\n"
+    assert n == 2

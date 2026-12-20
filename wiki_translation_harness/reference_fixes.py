@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 
+import mwparserfromhell as mwp
+
 from wiki_translation_harness.notes import IMPLICIT_NOTE_GROUP, NOTELIST_ALIASES, uses_implicit_note_group
 
 _REFERENCES_OPEN_RE = re.compile(r"<references\b[^>]*(?<!/)>", re.IGNORECASE)
@@ -66,6 +68,12 @@ def _group_value(match: re.Match[str]) -> str:
     return next(g for g in match.groups()[1:] if g is not None).strip()
 
 
+_REF_OPEN_TAG_RE = re.compile(r"<ref\b[^>]*>", re.IGNORECASE)
+_GROUP_ATTR_STRIP_RE = re.compile(
+    r"\s+group\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'/>]+)", re.IGNORECASE
+)
+
+
 def restore_ref_group_names(text: str, source_text: str) -> tuple[str, dict[str, str]]:
     """Undo translation of a footnote group's name (group=note ->
     group="shënim").
@@ -92,6 +100,15 @@ def restore_ref_group_names(text: str, source_text: str) -> tuple[str, dict[str,
     unknown = text_groups - source_groups
     if not unknown:
         return text, {}
+    if not source_groups:
+        # The source has no footnote group at all (Slavery), so every group
+        # is the model's invention: it tagged ordinary citations
+        # <ref group="sh"> and no list for that group exists, which Cite
+        # reports as an error. Put the refs back in the main list.
+        def _strip(tag: re.Match[str]) -> str:
+            return _GROUP_ATTR_STRIP_RE.sub("", tag.group(0))
+
+        return _REF_OPEN_TAG_RE.sub(_strip, text), {name: "" for name in unknown}
     if len(source_groups) == 1:
         (target,) = source_groups
         renamed = {name: target for name in unknown}
@@ -518,3 +535,74 @@ def restore_ref_names(text: str, source_text: str) -> tuple[str, dict[str, list[
     for start, end, replacement in sorted(edits, reverse=True):
         text = text[:start] + replacement + text[end:]
     return text, changes
+
+
+def drop_unused_list_ref_definitions(text: str) -> tuple[str, int]:
+    """Remove named list definitions whose group and name have no body use."""
+    code = mwp.parse(text)
+    lists = [
+        (tag.contents, str(tag.get("group").value).strip() if tag.has("group") else "")
+        for tag in code.filter_tags()
+        if tag.tag.matches("references") and tag.contents
+    ]
+    templates = code.filter_templates()
+    # These templates can cite a name without an explicit <ref> reuse.
+    if any(template.name.matches(("R", "Ref reuse", "Ref name")) for template in templates):
+        return text, 0
+    for template in templates:
+        if template.name.matches(("Reflist", "References")) and template.has("refs"):
+            group = str(template.get("group").value).strip() if template.has("group") else ""
+            lists.append((template.get("refs").value, group))
+
+    def key(tag, default_group: str = "") -> tuple[str, str]:
+        group = str(tag.get("group").value).strip() if tag.has("group") else default_group
+        return group, str(tag.get("name").value).strip()
+
+    definitions = [
+        (body, tag, key(tag, group))
+        for body, group in lists
+        for tag in body.filter_tags(recursive=False)
+        if tag.tag.matches("ref") and tag.has("name") and not tag.self_closing
+    ]
+    if not definitions:
+        return text, 0
+    list_tags = {id(tag) for body, _ in lists for tag in body.filter_tags()}
+    uses = {
+        key(tag) for tag in code.filter_tags()
+        if tag.tag.matches("ref") and tag.has("name") and id(tag) not in list_tags
+    }
+    removed = 0
+    for body, tag, identity in definitions:
+        if identity not in uses:
+            body.remove(tag)
+            removed += 1
+    return str(code), removed
+
+
+def add_missing_ref_group_renderers(text: str) -> tuple[str, int]:
+    """Add renderers for explicit groups that have citations but no list."""
+    if not _GROUP_ATTR_RE.search(text):
+        return text, 0
+    code = mwp.parse(text)
+    groups: set[str] = set()
+    rendered: set[str] = set()
+    for tag in code.filter_tags():
+        if not tag.has("group"):
+            continue
+        group = str(tag.get("group").value).strip()
+        if tag.tag.matches("ref"):
+            groups.add(group)
+        elif tag.tag.matches("references"):
+            rendered.add(group)
+    for template in code.filter_templates():
+        if template.name.matches(("Reflist", "References", "Notelist", *NOTELIST_ALIASES)):
+            if template.has("group"):
+                rendered.add(str(template.get("group").value).strip())
+            elif not template.name.matches(("Reflist", "References")):
+                rendered.add(IMPLICIT_NOTE_GROUP)
+
+    missing = sorted(group for group in groups - rendered if re.fullmatch(r'[\w .-]+', group))
+    if not missing:
+        return text, 0
+    lists = "\n".join(f'<references group="{group}" />' for group in missing)
+    return f"{text.rstrip()}\n\n{lists}\n", len(missing)

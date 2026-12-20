@@ -93,3 +93,13 @@ def record_needs_human_review(
     _write_index(output_dir, entries)
 
     return review_path
+
+
+def clear_needs_human_review(output_dir: Path, title: str) -> None:
+    """Remove a stale review artifact after an article is saved successfully."""
+    review_path_for(output_dir, title).unlink(missing_ok=True)
+    entries = [e for e in _load_index(output_dir) if e.get("title") != title]
+    if entries:
+        _write_index(output_dir, entries)
+    else:
+        _index_path(output_dir).unlink(missing_ok=True)

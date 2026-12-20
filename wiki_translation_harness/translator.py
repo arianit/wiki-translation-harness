@@ -58,6 +58,47 @@ def split_heading_and_reference_definitions(text: str) -> tuple[str, str] | None
     return head, sep + rest
 
 
+_ENGLISH_STOPWORDS = frozenset(
+    "a an and as at between by for from in into of on or the to under with without versus vs".split()
+)
+_HEADING_FULL_RE = re.compile(r"^(?P<eq>=+)[ \t]*(?P<title>[^=\n]*?)[ \t]*(?P=eq)[ \t]*$", re.MULTILINE)
+
+
+def _headings(text: str) -> list[re.Match]:
+    return list(_HEADING_FULL_RE.finditer(text))
+
+
+def untranslated_headings(source_text: str, translated_text: str) -> list[int]:
+    """Indexes of headings the model left as the English source: same
+    position, level and text as the source heading, and the text reads as
+    English (contains an English function word, e.g. 'Prognosis, staging,
+    and survival'). Only checked when both sides have the same heading
+    count, so positions pair up."""
+    src, out = _headings(source_text), _headings(translated_text)
+    if len(src) != len(out):
+        return []
+    found = []
+    for i, (a, b) in enumerate(zip(src, out)):
+        if a["eq"] != b["eq"] or a["title"].strip() != b["title"].strip():
+            continue
+        words = re.findall(r"[A-Za-z]+", a["title"])
+        if any(w in _ENGLISH_STOPWORDS for w in words):
+            found.append(i)
+    return found
+
+
+def replace_headings(text: str, replacements: dict[int, str]) -> str:
+    """Replace the title of the Nth heading with replacements[N]."""
+    out, last = [], 0
+    for i, m in enumerate(_headings(text)):
+        if i in replacements:
+            out.append(text[last:m.start()])
+            out.append(f"{m['eq']} {replacements[i]} {m['eq']}")
+            last = m.end()
+    out.append(text[last:])
+    return "".join(out)
+
+
 def keep_source_reference_block(source_text: str, translated_text: str) -> str:
     """For a heading + reference-definitions chunk, only the heading needs
     the model: it rewrites the definitions that follow (dropping the
@@ -186,6 +227,12 @@ async def translate_chunk(
     cached_text = cache.get(key) if cache is not None else None
     if cached_text is not None:
         cached_text = keep_source_reference_block(chunk.text, cached_text)
+        if untranslated_headings(chunk.text, cached_text):
+            logger.warning(
+                "Ignoring cached translation of %r chunk %d: it left English headings",
+                chunk.article_title, chunk.order,
+            )
+            cached_text = None
         if dropped_infoboxes(chunk.text, cached_text):
             logger.warning(
                 "Ignoring cached translation of %r chunk %d: it dropped the source infobox",
@@ -253,6 +300,31 @@ async def translate_chunk(
                     restored, chunk.article_title, chunk.order,
                 )
     translated_text = keep_source_reference_block(chunk.text, translated_text)
+    leftover = untranslated_headings(chunk.text, translated_text)
+    if leftover:
+        # The model sometimes translates a section's body but copies its
+        # heading; asked about the headings alone it translates them.
+        source_heads = _headings(chunk.text)
+        head_lines = "\n".join(source_heads[i].group(0).strip() for i in leftover)
+        logger.warning(
+            "Translation of %r chunk %d left %d heading(s) in English; translating them on their own",
+            chunk.article_title, chunk.order, len(leftover),
+        )
+        head_messages = build_translation_messages(
+            skill, chunk.source_lang, config.target_lang, chunk.article_title,
+            "Headings", head_lines, verified_facts_block=facts_block,
+        )
+        head_result = await run_completion(effective_client, effective_model, head_messages, config.temperature, effective_pricing, on_retry=on_retry)
+        stats.record_usage(effective_model, head_result)
+        total_prompt_tokens += head_result.prompt_tokens
+        total_completion_tokens += head_result.completion_tokens
+        total_latency += head_result.latency_s
+        new_heads = [h for h in (ln.strip() for ln in head_result.text.strip().splitlines()) if h]
+        parsed = [_HEADING_FULL_RE.match(h) for h in new_heads]
+        if len(parsed) == len(leftover) and all(parsed):
+            translated_text = replace_headings(
+                translated_text, {i: m["title"] for i, m in zip(leftover, parsed)}
+            )
     validation = ValidationResult(valid=True)
     repair_attempts = 0
 
@@ -276,6 +348,7 @@ async def translate_chunk(
                 effective_pricing,
                 on_retry=on_retry,
                 qa_skill=qa_skill,
+                source_text=chunk.text,
             )
             stats.record_usage(effective_model, repair_result)
             total_prompt_tokens += repair_result.prompt_tokens

@@ -41,9 +41,11 @@ async def repair_chunk(
     pricing: ModelPricing | None,
     on_retry: RetryCallback | None = None,
     qa_skill: SkillContent | None = None,
+    source_text: str | None = None,
 ) -> TranslationResult:
     messages = build_repair_messages(
-        skill, source_lang, target_lang, article_title, section_title, invalid_text, errors, qa_skill=qa_skill
+        skill, source_lang, target_lang, article_title, section_title, invalid_text, errors,
+        qa_skill=qa_skill, source_text=source_text
     )
     result = await run_completion(client, model, messages, temperature, pricing, on_retry=on_retry)
     return _discard_if_notes_lost(result, invalid_text, article_title, section_title)

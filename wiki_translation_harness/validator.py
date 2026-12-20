@@ -297,6 +297,31 @@ def _cell_span(cell_text: str) -> tuple[int, int]:
     return (int(rowspan.group(1)) if rowspan else 1, int(colspan.group(1)) if colspan else 1)
 
 
+def _mask_nested_pipes(block: str) -> str:
+    """Replaces every `|` inside a {{template}} or [[link]] with a NUL, keeping
+    offsets. A `{{slink||Section}}`, `{{collapsible list|...}}` or a
+    multi-line template whose continuation lines start with `|` is cell
+    content, not cell separators (USD's infobox table was reported as rows
+    of width 3-5)."""
+    out = list(block)
+    stack: list[str] = []
+    i = 0
+    while i < len(block):
+        pair = block[i : i + 2]
+        if pair in ("{{", "[["):
+            stack.append(pair)
+            i += 2
+            continue
+        if stack and pair == ("}}" if stack[-1] == "{{" else "]]"):
+            stack.pop()
+            i += 2
+            continue
+        if stack and block[i] == "|":
+            out[i] = "\0"
+        i += 1
+    return "".join(out)
+
+
 def _parse_table_rows(block: str) -> list[tuple[int, list[tuple[int, int]]]] | None:
     """Returns [(line_offset_within_block, [(rowspan, colspan), ...]), ...]
     for each data/header row, or None if the block isn't confidently
@@ -310,7 +335,7 @@ def _parse_table_rows(block: str) -> list[tuple[int, list[tuple[int, int]]]] | N
     in_row = False
     implicit_first_row = False  # the row between "{|" and the first "|-"
     offset = 0
-    for line in block.split("\n"):
+    for line in _mask_nested_pipes(block).split("\n"):
         stripped = line.rstrip()
         if stripped.startswith("{|"):
             in_row = True

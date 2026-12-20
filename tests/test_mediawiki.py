@@ -170,3 +170,31 @@ async def test_existing_templates_follows_redirects_and_marks_missing():
         "Infobox old": "Template:Infobox new",
         "Nope": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_existing_pages_follows_redirects_and_marks_missing():
+    sq_api = "https://sq.wikipedia.org/w/api.php"
+    with respx.mock(base_url=sq_api) as mock:
+        mock.get(params={"action": "query"}).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "normalized": [{"from": "physics", "to": "Physics"}],
+                        "redirects": [{"from": "Astronomy", "to": "Astronomi"}],
+                        "pages": [
+                            {"title": "Physics"},
+                            {"title": "Astronomi"},
+                            {"title": "Missing", "missing": True},
+                        ],
+                    }
+                },
+            )
+        )
+        client = MediaWikiClient(sq_api, "test-agent/1.0")
+        try:
+            found = await client.existing_pages(["physics", "Astronomy", "Missing"])
+        finally:
+            await client.aclose()
+    assert found == {"physics": True, "Astronomy": True, "Missing": False}

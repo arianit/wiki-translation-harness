@@ -74,3 +74,86 @@ def test_empty_url_counts_as_missing():
     empty = CLEAN + "<ref>{{cite web|url= |title=Y|language=en}}</ref>"
     assert "qa_cite_web_no_url" not in _kinds(with_url)
     assert "qa_cite_web_no_url" in _kinds(empty)
+
+
+def test_entry_url_satisfies_orphan_url_qualifier():
+    text = CLEAN + "{{Cite encyclopedia|entry=X|entry-url=https://x|access-date=2021-02-06}}"
+    assert "qa_cite_orphan_url_qualifier" not in _kinds(text)
+
+
+def test_bare_items_in_a_topic_list_are_flagged():
+    text = CLEAN + "== Shiko edhe ==\n* Politika e vaksinimit\n* [[Vaksina|vaksinat]]\n"
+    issues = [i for i in run_qa_checks(text) if i.kind == "qa_unlinked_list_item"]
+    assert [i.snippet for i in issues] == ["* Politika e vaksinimit"]
+
+
+def test_numbered_bare_disease_items_are_flagged():
+    text = CLEAN + "== Lista ==\n# Ethet e verdha\n# [[Malaria]]\n"
+    assert "qa_unlinked_list_item" in _kinds(text)
+
+
+def test_reference_and_prose_bullets_are_not_flagged():
+    text = CLEAN + (
+        "== Lidhje të jashtme ==\n* Përmbledhje\n"
+        "== Lista ==\n* Ky është një fjali e plotë.\n* {{ill|Hipoteza|en|Hypothesis}}\n"
+    )
+    assert "qa_unlinked_list_item" not in _kinds(text)
+
+
+def test_raw_en_link_in_a_list_is_flagged():
+    text = CLEAN + "== Shiko edhe ==\n* [[:en:Diffusing capacity|Kapaciteti i difuzionit]]\n"
+    assert "qa_raw_en_link_in_list" in _kinds(text)
+    assert "qa_raw_en_link_in_list" not in _kinds(CLEAN + "Shih [[:en:Foo|foo]] në tekst.\n")
+
+
+def test_section_with_only_a_hatnote_is_flagged_as_empty():
+    text = CLEAN + "\n== Raporti gjinor ==\n{{Hatnote|Artikulli kryesor: {{ill|Raporti gjinor|en|Sex ratio}}}}\n\n== Tjetër ==\nTekst.\n"
+    assert "qa_empty_section" in _kinds(text)
+
+
+def test_section_with_text_or_subsections_is_not_empty():
+    with_text = "== A ==\n{{Hatnote|Artikulli kryesor: X}}\nTekst.\n\n== B ==\nTekst.\n"
+    parent = "== A ==\n{{Hatnote|Artikulli kryesor: X}}\n=== A1 ===\nTekst.\n"
+    assert "qa_empty_section" not in _kinds(with_text)
+    assert "qa_empty_section" not in _kinds(parent)
+
+
+def test_bold_definition_bullets_are_not_unlinked_topic_items():
+    text = CLEAN + "\n== Llojet ==\n* '''raporti parësor''' — në fekondim\n* '''raporti dytësor''' — në lindje\n"
+    assert "qa_unlinked_list_item" not in _kinds(text)
+
+
+def test_flags_plain_text_hatnote_targets_in_dalloje_and_free_text_hatnote():
+    # Desert regression: Dalloje with a bare word, free-text Hatnote with bare titles.
+    assert "qa_hatnote_bare_target" in _kinds(CLEAN + "{{Dalloje|Ëmbëlsira}}")
+    assert "qa_hatnote_bare_target" in _kinds(
+        CLEAN + "{{Hatnote|terrenin e thatë; klimën shkretinore; Shkretëtira (kthjellim)}}"
+    )
+
+
+def test_hatnote_with_ill_or_link_targets_is_fine():
+    assert "qa_hatnote_bare_target" not in _kinds(
+        CLEAN + "{{Dalloje|text=Mos të ngatërrohet me {{ill|Ëmbëlsira|en|Dessert}}.}}"
+    )
+    assert "qa_hatnote_bare_target" not in _kinds(
+        CLEAN + "{{Hatnote|Artikulli kryesor: [[Shkretëtira]]}}"
+    )
+
+
+def test_plain_entries_in_ordinary_article_sections_are_allowed():
+    text = CLEAN + "== Arsimi ==\n* Politeknikumi Grace\n* [[Universiteti i Lagosit]]\n"
+    assert "qa_unlinked_list_item" not in _kinds(text)
+
+
+def test_flags_code_fence_date_and_age_order_and_ill_in_link():
+    kinds = _kinds(CLEAN + "```\n{{death date and age|1945|4|12|1882|1|30}} [[{{ill|Jaku|en|Yak}}]]\n")
+    assert {"qa_code_fence", "qa_date_and_age_order", "qa_ill_inside_wikilink"} <= kinds
+
+
+def test_empty_section_faithful_to_source_not_flagged():
+    source = "== Further reading ==\n{{Main|Bibliography of France}}\n\n== References ==\n{{reflist}}\n"
+    text = CLEAN + "\n== Literatura e mëtejshme ==\n{{Hatnote|Artikulli kryesor: {{ill|Bibliografia|en|Bibliography of France}}}}\n"
+    assert "qa_empty_section" in _kinds(text)
+    assert "qa_empty_section" not in {i.kind for i in run_qa_checks(text, source)}
+    stub = text + "\n== Tjetër ==\n{{Kryesor|X}}\n"
+    assert "qa_empty_section" in {i.kind for i in run_qa_checks(stub, source)}

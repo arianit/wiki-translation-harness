@@ -105,6 +105,28 @@ def extract_template_names(wikitext: str) -> list[str]:
     return list(seen.keys())
 
 
+def extract_portal_targets(wikitext: str) -> list[str]:
+    """Return the positional portal page names used by ``{{Portal}}``.
+
+    Portal names are template parameters, not wikilinks, so the ordinary link
+    extractor never verifies them.  They are page titles in the main
+    namespace, and must be checked separately before the translator is told
+    that a portal may be included.
+    """
+    seen: dict[str, None] = {}
+    for template in mwp.parse(wikitext).filter_templates(recursive=True):
+        if str(template.name).strip().replace("_", " ").lower() != "portal":
+            continue
+        for param in template.params:
+            name = str(param.name).strip()
+            if not name.isdigit():
+                continue
+            target = str(param.value).strip()
+            if target:
+                seen.setdefault(target, None)
+    return list(seen)
+
+
 _TEMPLATE_PARAM_RE = re.compile(r"\{\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*[|}]")
 
 
@@ -324,6 +346,9 @@ class VerifiedFacts:
 
     links: dict[str, str | None] = field(default_factory=dict)
     templates: dict[str, str | None] = field(default_factory=dict)
+    # Portal template parameters are main-namespace pages, not templates or
+    # wikilinks, so they get their own existence check.
+    portals: dict[str, str | None] = field(default_factory=dict)
     template_params: dict[str, list[str]] = field(default_factory=dict)  # keyed by source template name
     # Set when the article itself already has a target-wiki sitelink — this
     # is a rewrite, not a first translation (see the skill's own "Check
@@ -355,7 +380,7 @@ class VerifiedFacts:
     glossary: dict[str, str] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
-        return not self.links and not self.templates and not self.existing_target_title
+        return not self.links and not self.templates and not self.portals and not self.existing_target_title
 
     def record_established_renderings(self, translated_text: str) -> None:
         """Scans one chunk's own translated output for {{ill|display|en|
@@ -461,6 +486,7 @@ async def verify_wikitext(
     translation judgment happens here — only what already exists is checked."""
     link_targets = extract_link_targets(wikitext)
     template_names = extract_template_names(wikitext)
+    portal_targets = extract_portal_targets(wikitext)
 
     verifier = WikidataVerifier(wikidata_client, source_lang, target_lang)
 
@@ -470,6 +496,21 @@ async def verify_wikitext(
     templates = await _resolve_cached_then_live(
         template_names, "template", source_lang, target_lang, cache, verifier.check_template_sitelinks
     )
+    # Portal parameters are article titles.  Prefer a Wikidata sitelink for a
+    # translated sqwiki title, then fall back to a direct same-title lookup:
+    # many portals have no Wikidata item but still exist on sqwiki.
+    portals = await _resolve_cached_then_live(
+        portal_targets, "portal", source_lang, target_lang, cache, verifier.check_sitelinks
+    )
+    portals = {title: portals.get(title) for title in portal_targets}
+    unresolved_portals = [title for title, target in portals.items() if target is None]
+    if unresolved_portals and target_mw_client is not None:
+        try:
+            on_target = await target_mw_client.existing_pages(unresolved_portals)
+        except Exception as exc:
+            logger.warning("Target-wiki portal lookup failed for %r: %s", article_title, exc)
+            on_target = {}
+        portals.update({title: title for title, exists in on_target.items() if exists})
     # Wikidata only knows a template when its item has a sitelink to the
     # target wiki, but sqwiki carries many English-named templates (Stampa:
     # Infobox planet) without one. Told "NOT FOUND", the model drops or
@@ -527,6 +568,7 @@ async def verify_wikitext(
     return VerifiedFacts(
         links=links,
         templates=templates,
+        portals=portals,
         template_params=template_params,
         existing_target_title=existing_target_title,
         existing_target_bytes=existing_target_bytes,
@@ -542,6 +584,7 @@ def build_verified_facts_block(chunk_text: str, facts: VerifiedFacts) -> str:
     the target wiki, not how to phrase or grammar-check anything."""
     chunk_links = extract_link_targets(chunk_text)
     chunk_templates = extract_template_names(chunk_text)
+    chunk_portals = extract_portal_targets(chunk_text)
 
     link_lines = []
     for title in chunk_links:
@@ -593,6 +636,16 @@ def build_verified_facts_block(chunk_text: str, facts: VerifiedFacts) -> str:
         else:
             template_lines.append(f"- {{{{{name}}}}} -> NOT FOUND on target wiki")
 
+    portal_lines = []
+    for name in chunk_portals:
+        if name not in facts.portals:
+            continue
+        target = facts.portals[name]
+        if target:
+            portal_lines.append(f"- portal {name!r} -> confirmed page [[{target}]]")
+        else:
+            portal_lines.append(f"- portal {name!r} -> NOT FOUND on target wiki; do not include it")
+
     parts: list[str] = []
 
     if facts.existing_target_title:
@@ -620,10 +673,10 @@ def build_verified_facts_block(chunk_text: str, facts: VerifiedFacts) -> str:
             + "\n".join(glossary_block)
         )
 
-    if not link_lines and not template_lines and not parts:
+    if not link_lines and not template_lines and not portal_lines and not parts:
         return ""
 
-    if link_lines or template_lines:
+    if link_lines or template_lines or portal_lines:
         detail = [
             "Pre-verified facts about links/templates in this section (already "
             "checked by the harness against Wikidata/the target wiki — use these "
@@ -633,6 +686,11 @@ def build_verified_facts_block(chunk_text: str, facts: VerifiedFacts) -> str:
             detail.append("Links:\n" + "\n".join(link_lines))
         if template_lines:
             detail.append("Templates:\n" + "\n".join(template_lines))
+        if portal_lines:
+            detail.append(
+                "Portals (include only confirmed pages; omit NOT FOUND portals):\n"
+                + "\n".join(portal_lines)
+            )
         parts.append("\n\n".join(detail))
 
     return "\n\n".join(parts)

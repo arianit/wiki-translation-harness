@@ -242,3 +242,12 @@ def test_table_header_line_split_on_double_pipe_is_not_a_span_mismatch():
     )
     result = validate_wikitext(text)
     assert not [i for i in result.issues if i.kind == "table_span_mismatch"]
+
+
+def test_table_pipes_inside_templates_are_not_cell_separators():
+    text = (
+        '{| class="infobox"\n|-\n! Emri\n| Dollari\n|-\n! Nofkat\n| {{collapsible list\n| Ace, bean\n'
+        "| '''Shumësi''':|bucks\n}}\n|-\n! Përdoruesit\n| Shih {{nowrap|1={{slink||Përdoruesit zyrtarë}} (19)}}\n"
+        "|-\n! Kodi\n| USD\n|}"
+    )
+    assert not [i for i in validate_wikitext(text).issues if i.kind == "table_span_mismatch"]

@@ -14,12 +14,15 @@ independence from the per-chunk loop), not re-testing either validator.
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from wiki_translation_harness.cache import TranslationCache, compute_key
-from wiki_translation_harness.models import Chunk, Config, RunStats, ValidationIssue
+from wiki_translation_harness import claude_code_client
+from wiki_translation_harness.models import Chunk, ChunkStatus, Config, RunStats, ValidationIssue
 from wiki_translation_harness.pipeline import (
+    _ArticleRunner,
     run_assembly_repair,
     run_review_pass,
     _consistency_directives,
@@ -37,6 +40,32 @@ from wiki_translation_harness.reference_fixes import (
 )
 from wiki_translation_harness.skill_loader import SkillContent
 from wiki_translation_harness.verification import VerifiedFacts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quota_wait", [False, True])
+async def test_article_timeout_excludes_shared_claude_quota_wait(monkeypatch, quota_wait):
+    monkeypatch.setattr(claude_code_client, "_limit_wait_until", 0.0)
+    chunk = SimpleNamespace(status=ChunkStatus.PENDING)
+
+    async def translate_chunk(source, chunks, chunk, facts, stats):
+        if quota_wait:
+            await claude_code_client._wait_for_limit_reset(0.15, "test quota")
+        else:
+            await asyncio.sleep(0.15)
+        chunk.status = ChunkStatus.TRANSLATED
+        stats["chunks_done"] += 1
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(glossary=False, article_timeout_s=0.05),
+        engines=None,
+        stats=RunStats(),
+        _translate_chunk=translate_chunk,
+        _article_done=lambda *_: None,
+    )
+    result = await _ArticleRunner._translate_chunks(runner, SimpleNamespace(title="Test"), [chunk], None)
+    assert result is quota_wait
+    assert chunk.status == (ChunkStatus.TRANSLATED if quota_wait else ChunkStatus.FAILED)
 
 
 class FakeOpenRouterClient:
@@ -390,7 +419,7 @@ async def test_review_pass_structural_only_chunk_keeps_syntax_prompt():
 
     assert rounds == 1
     assert "keep all wording" in client.calls[1][0]["content"]
-    assert "BEGIN SOURCE WIKITEXT" not in client.calls[1][1]["content"]
+    assert f"BEGIN SOURCE WIKITEXT ---\n{chunk.text}" in client.calls[1][1]["content"]
 
 
 @pytest.mark.asyncio
@@ -431,7 +460,7 @@ async def test_review_pass_localizes_finding_to_owning_chunk_only():
         ]
     )
     stats = RunStats()
-    initial = a.translated_text + b.translated_text
+    initial = f"{a.translated_text}\n{b.translated_text}"
 
     await run_review_pass(
         [a, b], _FakeSource(), _config(), initial, client, "review-model", _skill(), None,
@@ -997,3 +1026,57 @@ def test_collapse_conflicting_ref_definitions_leaves_genuinely_different_sources
     source = '<ref name="x">one</ref> <ref name="x">two</ref>'
     text = '<ref name="x">një</ref> <ref name="x">dy</ref>'
     assert collapse_conflicting_ref_definitions(text, source) == (text, [])
+
+
+def test_restore_ref_group_names_strips_groups_when_source_has_none():
+    # Regression (Slavery): the source has no footnote group, yet the model
+    # tagged ordinary citations <ref group="sh"> with no matching list.
+    source = "x<ref>{{cite web|url=u}}</ref>\n{{Reflist}}\n"
+    text = 'x<ref group="sh">{{cite web|url=u}}</ref> y<ref name="a" group="sh" />\n{{Reflist}}\n'
+    patched, renamed = restore_ref_group_names(text, source)
+    assert 'group=' not in patched
+    assert patched.startswith('x<ref>{{cite web|url=u}}</ref> y<ref name="a" />')
+    assert renamed == {"sh": ""}
+
+
+def test_normalize_double_quotes_uses_straight_quotes():
+    from wiki_translation_harness.pipeline import normalize_double_quotes
+
+    text = "«Djalli ideal», „Djalli ideal“, “Djalli ideal” dhe l’Aquila"
+    assert normalize_double_quotes(text) == '"Djalli ideal", "Djalli ideal", "Djalli ideal" dhe l’Aquila'
+
+
+def test_assembly_line_map_accounts_for_removed_and_inserted_lines():
+    from wiki_translation_harness.pipeline import _assembly_line_map
+
+    raw = "Lead\n{{Portal|X}}\nText\n== Next ==\n* Entry"
+    processed = "Lead\nText\n\n== Next ==\n* Entry"
+    assert _assembly_line_map(raw, processed)[5] == 5
+    assert _assembly_line_map(raw, processed)[2] == 3
+    assert 3 not in _assembly_line_map(raw, processed)
+
+
+def test_unused_list_refs_are_pruned_by_group():
+    from wiki_translation_harness.reference_fixes import drop_unused_list_ref_definitions
+
+    text = (
+        '<ref name="used" group="note"/>'
+        '{{Reflist|group=note|refs=<ref name="used">Keep</ref><ref name="extra">Drop</ref>}}'
+        '<references><ref name="used">Different group</ref></references>'
+    )
+    repaired, count = drop_unused_list_ref_definitions(text)
+    assert count == 2
+    assert '<ref name="used">Keep</ref>' in repaired
+    assert "Drop" not in repaired
+    assert "Different group" not in repaired
+    assert drop_unused_list_ref_definitions(repaired) == (repaired, 0)
+
+
+def test_missing_group_renderer_is_added_only_once():
+    from wiki_translation_harness.reference_fixes import add_missing_ref_group_renderers
+
+    text = '<ref group="sources">A</ref><ref group="note">B</ref>{{Reflist|group=note}}'
+    repaired, count = add_missing_ref_group_renderers(text)
+    assert count == 1
+    assert repaired.endswith('<references group="sources" />\n')
+    assert add_missing_ref_group_renderers(repaired) == (repaired, 0)

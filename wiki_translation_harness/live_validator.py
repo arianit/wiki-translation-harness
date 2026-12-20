@@ -29,6 +29,10 @@ except for the Scribunto case where MediaWiki genuinely does not localize
 from __future__ import annotations
 
 import re
+from html import unescape
+from urllib.parse import parse_qs, urlsplit
+
+import mwparserfromhell as mwp
 
 from wiki_translation_harness.mediawiki import MediaWikiClient
 from wiki_translation_harness.models import ValidationIssue, ValidationResult
@@ -49,10 +53,25 @@ _SNIPPET_MAX = 120
 # so the scan lands on the inner error span instead. Confirmed against a
 # live sq.wikipedia.org action=parse response, not guessed.
 _ERROR_SPAN_RE = re.compile(
-    r'<(?P<tag>strong|span)\b[^>]*\bclass="(?=[^"]*(?:scribunto-error|cite[-_]error))(?P<cls>[^"]*)"[^>]*>(?P<msg>.*?)</(?P=tag)>',
+    r'<(?P<tag>strong|span)\b(?P<attrs>[^>]*)\bclass="(?=[^"]*(?:scribunto-error|cite[-_]error|(?<![\w-])error(?![\w-])))(?P<cls>[^"]*)"[^>]*>(?P<msg>.*?)</(?P=tag)>',
     re.IGNORECASE | re.DOTALL,
 )
+# A bare class="error" is how ordinary templates report bad input on sqwiki,
+# none of which the Scribunto/Cite branches see: "Error: Invalid Gini value"
+# from Infobox country (a Gini written 27,6), "Gabim shprehjeje: Operator i
+# papritur <" from {{As of}}, "Gabim: Nevojitet datë e vlefshme vdekjeje" from
+# a {{death date and age}} in enwiki order. Confirmed with action=parse on
+# sq.wikipedia 2026-12-07. Module:Footnotes' "error harv-error" span is
+# skipped: it is hidden (display:none) and always fires when unsaved text is
+# parsed, because sfn targets resolve only on a saved page.
+_HIDDEN_ERROR_CLASSES = ("harv-error",)
 _COUNTRY_DATA_LEAK_RE = re.compile(r"Country[\s_-]data[\s_]\S+", re.IGNORECASE)
+# action=parse does not expose missing article links in structured metadata;
+# MediaWiki marks them in rendered HTML with the ``new`` CSS class.
+_REDLINK_RE = re.compile(
+    r'<a\b[^>]*\bclass="[^"]*\bnew\b[^"]*"[^>]*>(?P<body>.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
 
 # Dependency modules confirmed missing on sq.wikipedia that a legitimate,
 # EXISTING template can conditionally reach for, depending on which
@@ -157,6 +176,11 @@ def find_live_issues(parse_result: dict, source_text: str = "") -> list[Validati
         if not msg:
             continue
 
+        if any(hidden in cls for hidden in _HIDDEN_ERROR_CLASSES) or re.search(
+            r"display\s*:\s*none", match.group(0).split(">", 1)[0], re.IGNORECASE
+        ):
+            continue
+
         if "scribunto-error" in cls or re.search(r"script error|lua error", msg, re.IGNORECASE):
             line, snippet = _locate(source_text, msg[:40])
             issues.append(
@@ -187,6 +211,19 @@ def find_live_issues(parse_result: dict, source_text: str = "") -> list[Validati
                     snippet=snippet,
                 )
             )
+        else:
+            if msg in seen_cite_msgs:
+                continue
+            seen_cite_msgs.add(msg)
+            line, snippet = _locate(source_text, msg[:40])
+            issues.append(
+                ValidationIssue(
+                    kind="template_error",
+                    message=f"Template error rendered on the page: {msg}",
+                    line_number=line,
+                    snippet=snippet,
+                )
+            )
 
     # Visible text only, not raw HTML: MediaWiki's redlink markup repeats
     # the same leaked title in an href's query string, a title="" attribute,
@@ -205,6 +242,39 @@ def find_live_issues(parse_result: dict, source_text: str = "") -> list[Validati
             ValidationIssue(
                 kind="country_data_leak",
                 message=f"Raw flag/origin template text leaked into rendered output: {leaked!r}",
+                line_number=line,
+                snippet=snippet,
+            )
+        )
+
+    # Report article redlinks so they enter the normal repair loop.  Before
+    # this check, an article could render with arbitrary target-wiki redlinks
+    # and still be considered live-valid.
+    # A rendered {{ill}} deliberately has a red local link and a foreign
+    # fallback. Templates can also generate links the draft cannot edit.
+    direct_links = {
+        str(link.title).strip().split("#", 1)[0].replace("_", " ")
+        for link in mwp.parse(source_text).filter_wikilinks()
+    }
+    seen_redlinks: set[str] = set()
+    for match in _REDLINK_RE.finditer(html):
+        href = re.search(r'\bhref="([^"]+)"', match.group(0).split(">", 1)[0])
+        if href is None:
+            continue
+        target = parse_qs(urlsplit(unescape(href.group(1))).query).get("title", [""])[0].replace("_", " ")
+        if target not in direct_links:
+            continue
+        visible = re.sub(r"<[^>]+>", "", unescape(match.group("body"))).strip()
+        visible = re.sub(r"\s+", " ", visible)
+        if not visible or target in seen_redlinks:
+            continue
+        seen_redlinks.add(target)
+        line, snippet = _locate(source_text, visible)
+        issues.append(
+            ValidationIssue(
+                kind="redlink",
+                message=f"Article link {visible!r} does not exist on the target wiki",
+                severity="warning",
                 line_number=line,
                 snippet=snippet,
             )

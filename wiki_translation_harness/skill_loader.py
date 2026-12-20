@@ -41,9 +41,8 @@ from pathlib import Path
 
 _FRONTMATTER_RE = re.compile(r"^---\n.*?\n---\n", re.DOTALL)
 
-# Fixed operational framing only — zero translation content. This is what
-# makes single-shot, tool-less invocation of an interactive skill possible
-# at all; it does not tell the model how to translate anything.
+# Fixed operational framing plus the harness's mandatory link-format rule.
+# This ensures core output requirements remain active with pinned skills.
 _INVOCATION_FRAME = """\
 You are being invoked as an automated, non-interactive translation backend \
 by a batch harness. You have no internet access, no shell, and no tools in \
@@ -74,6 +73,13 @@ end-of-file concerns itself, outside of this request. Adding that block to \
 an individual section would corrupt the reassembled article by inserting it \
 mid-document.
 
+Mandatory list-link rule: link every bullet item that names a distinct, \
+article-worthy topic. Use a normal target-wiki wikilink when that article \
+exists; when it does not, use {{ill|localized display title|source language \
+code|exact source article title}}. Do not leave such list items bare or \
+merely italicized. In slash-separated aliases, link the main topic and \
+retain its translated synonyms in the display text.
+
 Your whole response is inserted verbatim into the reassembled article, so \
 respond with the translated MediaWiki wikitext for this section and nothing \
 else.
@@ -89,6 +95,20 @@ references, or comments).
 Fix the listed structural syntax errors by changing only the markup they \
 implicate; keep all wording exactly as it is. You have no internet access \
 or tools in this call.
+
+Do not return the input unchanged when an error applies. Before responding, \
+recount every delimiter named by the validator. For an unbalanced link or \
+template, repair the unmatched pair at the smallest natural span; do not \
+move the surrounding citation or prose. For a QA citation error, restore a \
+real URL from its archive URL when one is present, otherwise remove only the \
+invalid archive/access-date qualifiers. For a wrapped hatnote, use the \
+plain target-title form or the generic Hatnote/ill form described by the \
+finding. Preserve all citation text and reference names. When source context \
+is supplied, use it to recover dropped markup, original link targets and \
+citation fields. Translate missing source content only when a finding \
+identifies an omission. Never invent a link target or citation URL. If a \
+web citation has no URL in the source and is clearly a print publication, \
+use the appropriate print citation template and retain its bibliographic fields.
 
 Your whole response replaces the section verbatim, so respond with the \
 corrected MediaWiki wikitext and nothing else.
@@ -324,6 +344,7 @@ def build_repair_messages(
     invalid_text: str,
     errors: list[str],
     qa_skill: SkillContent | None = None,
+    source_text: str | None = None,
 ) -> list[dict[str, str]]:
     """qa_skill (the wikiqa pre-delivery checklist, loaded separately from
     the main translation skill(s) — see Config.qa_skill_path) is appended
@@ -347,6 +368,8 @@ def build_repair_messages(
         f"Validation errors found in the translated wikitext below:\n{error_list}\n\n"
         f"--- BEGIN INVALID TRANSLATED WIKITEXT ---\n{invalid_text}\n--- END INVALID TRANSLATED WIKITEXT ---"
     )
+    if source_text is not None:
+        user += f"\n\n--- BEGIN SOURCE WIKITEXT ---\n{source_text}\n--- END SOURCE WIKITEXT ---"
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
