@@ -39,6 +39,8 @@ _NOTELIST_ALIAS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NOTEFOOT_RE = re.compile(r"\{\{\s*note\s*foot\s*(?:\|[^{}]*)?\}\}", re.IGNORECASE)
+
 
 def normalize_notelist_aliases(wikitext: str) -> tuple[str, int]:
     """Rewrites enwiki's {{Nlist}}/{{Noteslist}}/... to {{notelist}} so the
@@ -46,8 +48,15 @@ def normalize_notelist_aliases(wikitext: str) -> tuple[str, int]:
     count it. Los Angeles and Julius Caesar ({{nlist}}, {{noteslist}}) lost
     their note list this way: it was counted as no list at all, so the
     cleanup removed every <references group="lower-alpha"> the model wrote,
-    the one under "Shënime" included. Returns (patched_text, rewritten_count)."""
-    return _NOTELIST_ALIAS_RE.subn(r"\1notelist", wikitext)
+    the one under "Shënime" included.
+
+    {{NoteFoot}}, the list for {{NoteTag}}'s group "note", is missing on
+    sqwiki; the model dropped it on Free content, leaving a Cite error and an
+    empty "Shënime shpjeguese" section. It becomes {{Reflist|group=note}}.
+    Returns (patched_text, rewritten_count)."""
+    wikitext, notefoot = _NOTEFOOT_RE.subn("{{Reflist|group=note}}", wikitext)
+    wikitext, aliases = _NOTELIST_ALIAS_RE.subn(r"\1notelist", wikitext)
+    return wikitext, notefoot + aliases
 
 
 def _norm(name: object) -> str:

@@ -189,3 +189,30 @@ async def expand_italian_data_templates(
 
     result.wikitext = str(code)
     return result
+
+
+async def expand_source_excerpts(
+    wikitext: str, title: str, mw_client: MediaWikiClient
+) -> tuple[str, int]:
+    """Supply excerpt bodies before chunking so they can be translated."""
+    code = mwp.parse(wikitext)
+    expanded: dict[str, str] = {}
+    count = 0
+    for template in code.filter_templates(recursive=False):
+        if _norm_name(template) != "excerpt":
+            continue
+        call = str(template)
+        if call not in expanded:
+            try:
+                body = (await mw_client.expand_templates(call, title)).strip()
+            except Exception as exc:
+                logger.warning("Could not expand %s in %r: %s", call, title, exc)
+                body = ""
+            if re.search(r'class=["\'][^"\']*\b(?:error|scribunto-error)\b|\{\{\s*excerpt\b', body, re.I):
+                body = ""
+            expanded[call] = body
+        if expanded[call]:
+            # Preserve block markup such as lists beginning on the first line.
+            code.replace(template, "\n" + expanded[call] + "\n")
+            count += 1
+    return str(code) if count else wikitext, count

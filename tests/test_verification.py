@@ -12,6 +12,7 @@ from wiki_translation_harness.verification import (
     build_verified_facts_block,
     existing_article_matches_by_length,
     extract_link_targets,
+    extract_portal_targets,
     extract_template_names,
     verify_wikitext,
 )
@@ -29,6 +30,11 @@ def test_extract_template_names_excludes_parser_functions():
     names = extract_template_names(text)
     assert "#if" not in names
     assert "PAGENAME" in names
+
+
+def test_extract_portal_targets_reads_only_positional_portal_parameters():
+    text = "{{Portal|Physics|Astronomy|1=Space|display=on}} {{Other|Physics}}"
+    assert extract_portal_targets(text) == ["Physics", "Astronomy", "Space"]
 
 
 def test_existing_article_matches_by_length_allows_language_size_difference():
@@ -127,6 +133,13 @@ def test_build_verified_facts_block_template_with_params():
     assert "confirmed present as {{Infobox royalty}}" in block
     assert "name, title, image" in block
     assert "do not invent or translate them" in block
+
+
+def test_build_verified_facts_block_requires_existing_portals():
+    facts = VerifiedFacts(portals={"Physics": "Fizikë", "Missing": None})
+    block = build_verified_facts_block("{{Portal|Physics|Missing}}", facts)
+    assert "portal 'Physics' -> confirmed page [[Fizikë]]" in block
+    assert "portal 'Missing' -> NOT FOUND on target wiki; do not include it" in block
 
 
 def test_record_established_renderings_extracts_ill_calls():

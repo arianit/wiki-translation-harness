@@ -315,6 +315,7 @@ def test_seconds_until_limit_reset_parses_five_hour_message():
 
 @pytest.mark.asyncio
 async def test_rate_limit_with_reset_time_waits_and_retries(monkeypatch):
+    monkeypatch.setattr("wiki_translation_harness.claude_code_client._limit_wait_until", 0.0)
     calls = []
 
     def fake_run(*a, **kw):

@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+### Added
+- **enwiki-only furniture is stripped from the output** (`layout_fixes.remove_project_furniture`): `{{Other uses}}`, `{{Use dmy/mdy dates}}`, `{{Use … English}}`, `{{Pp-*}}` and `{{Portal}}` tags.
+- Post-processing fixes: `{{ill}}` titles containing `=`, common QA markup slips, `{{death/birth date and age}}` and `{{As of}}` argument order, numeric infobox parameters restored from the source, `{{cite tweet}}` and other templates sqwiki lacks replaced, double quotes normalised, unused list-ref definitions dropped, missing ref-group renderers added.
+- New QA checks: unlinked items in topic-link lists, empty sections left as a bare hatnote, hatnote targets that are red links; untranslated headings are detected and replaced.
+- Claude Code limit waits are observable (`observe_limit_waits`).
+
+### Changed
+- Hatnote `{{ill}}` handling, live validation, repair and verification were tightened (see the code diff).
+
 ## [0.4.2] - 2026-11-02
 
 ### Changed

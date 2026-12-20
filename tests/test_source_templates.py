@@ -86,3 +86,22 @@ async def test_unexpandable_templates_are_left_in_place():
     )
     assert result.wikitext == "{{Popolazione|ITA}} e {{Demografia/Andali}}"
     assert (result.population, result.demography, result.skipped) == (0, 0, 2)
+
+
+@pytest.mark.asyncio
+async def test_source_excerpts_expand_before_translation_and_keep_refs():
+    from unittest.mock import AsyncMock
+
+    from wiki_translation_harness.source_templates import expand_source_excerpts
+
+    client = AsyncMock()
+    client.expand_templates.side_effect = [
+        '* [[Person]]<ref>{{Cite book|title=Source}}</ref>',
+        '<strong class="error">Missing page</strong>',
+    ]
+    text, count = await expand_source_excerpts(
+        "== People ==\n{{Excerpt|People}}\n{{Excerpt|Missing}}", "City", client
+    )
+    assert count == 1
+    assert '\n* [[Person]]<ref>{{Cite book|title=Source}}</ref>\n' in text
+    assert "{{Excerpt|Missing}}" in text

@@ -348,3 +348,15 @@ async def test_dropped_infobox_is_translated_on_its_own():
     assert chunk.translated_text.index("Infobox planet") < chunk.translated_text.index("'''Marsi'''")
     assert "A red planet" not in chunk.translated_text
     assert outcome.validation.valid
+
+
+def test_untranslated_headings_detects_copied_english_heading():
+    from wiki_translation_harness.translator import replace_headings, untranslated_headings
+
+    src = "=== Prognosis, staging, and survival ===\nA\n=== Symptoms ===\nB\n"
+    out = "=== Prognosis, staging, and survival ===\nA\n=== Simptomat ===\nB\n"
+    assert untranslated_headings(src, out) == [0]
+    assert replace_headings(out, {0: "Prognoza, fazat dhe mbijetesa"}).startswith(
+        "=== Prognoza, fazat dhe mbijetesa ===\nA"
+    )
+    assert untranslated_headings(src, "=== X ===\n") == []

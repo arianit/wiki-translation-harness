@@ -18,7 +18,11 @@ from typing import Awaitable, Callable
 
 import mwparserfromhell as mwp
 
-_ILL_IN_LINK_RE = re.compile(r"\[\[(\{\{\s*ill\s*\|[^{}\[\]]*\}\})(?:\|([^\[\]{}]*))?\]\]", re.IGNORECASE)
+# An optional #anchor after the {{ill}} ([[{{ill|Loudetia|en|Loudetia}}#species|Loudetia demeusei]]
+# on Kinshasa) is dropped: {{ill}} has no section parameter.
+_ILL_IN_LINK_RE = re.compile(
+    r"\[\[(\{\{\s*ill\s*\|[^{}\[\]]*\}\})(?:#[^\[\]{}|]*)?(?:\|([^\[\]{}]*))?\]\]", re.IGNORECASE
+)
 _ILL_IN_LABEL_RE = re.compile(r"\[\[[^\[\]|{}]+\|(\{\{\s*ill\s*\|[^{}\[\]]*\}\})\]\]", re.IGNORECASE)
 _HEADING_RE = re.compile(r"^=+[^=\n](?:.*[^=\n])?=+[ \t]*$")
 _WAYBACK_RE = re.compile(r"web\.archive\.org/web/(\d{4})(\d{2})(\d{2})\d*")
@@ -41,6 +45,65 @@ _SQ_MONTHS = {
     "tetor": "October", "nëntor": "November", "dhjetor": "December",
 }
 _DATE_PARAMS = ("date", "access-date", "accessdate", "archive-date", "archivedate")
+
+_WAYBACK_ORIGINAL_RE = re.compile(
+    r"https?://web\.archive\.org/web/\d{4,14}/(?P<url>https?://[^\s|}]+)",
+    re.IGNORECASE,
+)
+_HATNOTE_NAMES = {"main", "kryesor", "see also", "shiko gjithashtu", "shih"}
+_HATNOTE_LABELS = {
+    "main": "Artikulli kryesor",
+    "kryesor": "Artikulli kryesor",
+    "see also": "Shih edhe",
+    "shiko gjithashtu": "Shih edhe",
+    "shih": "Shih",
+}
+_SINGLE_LINK_CLOSE_RE = re.compile(r"(\[\[[^\[\]\n]*\])([^\[\]\n]|<ref\b|$)", re.IGNORECASE)
+_ILL_NAMED_PARAMS = {"lt", "lang", "cat", "qid", "nolink", "display", "label"}
+
+
+def fix_ill_titles_with_equals(text: str) -> tuple[str, int]:
+    """Number malformed positional {{ill}} arguments containing ``=``.
+
+    In wikitext, ``{{ill|A = B|en|C = D}}`` parses the title strings as
+    named parameters. Explicit numeric keys keep those strings positional.
+    """
+    code = mwp.parse(text)
+    changed = 0
+    for template in code.filter_templates(recursive=True):
+        name = str(template.name).strip().replace("_", " ").casefold()
+        if name not in {"ill", "interlanguage link", "interlanguage link multi"}:
+            continue
+        malformed = any(
+            param.showkey
+            and not str(param.name).strip().isdigit()
+            and str(param.name).strip().casefold() not in _ILL_NAMED_PARAMS
+            and "=" not in str(param.name)
+            for param in template.params
+        )
+        if not malformed:
+            continue
+        rebuilt: list[tuple[str, str, bool]] = []
+        position = 0
+        for param in template.params:
+            param_name = str(param.name).strip()
+            if param.showkey and param_name.isdigit():
+                position = max(position, int(param_name))
+                rebuilt.append((param_name, str(param.value), True))
+            elif param.showkey and param_name.casefold() not in _ILL_NAMED_PARAMS:
+                position += 1
+                value = f"{param.name}={param.value}"
+                rebuilt.append((str(position), value, True))
+            elif not param.showkey:
+                position += 1
+                rebuilt.append((str(position), str(param.value), True))
+            else:
+                rebuilt.append((param_name, str(param.value), True))
+        template.params.clear()
+        for param_name, value, showkey in rebuilt:
+            template.add(param_name, value, showkey=showkey)
+        changed += 1
+    return str(code), changed
 
 
 def _month(name: str) -> int | None:
@@ -116,8 +179,7 @@ def fix_archive_dates(text: str) -> tuple[str, int]:
     fixed = 0
     for tmpl in code.filter_templates(recursive=True):
         name = str(tmpl.name).strip().lower()
-        if not (name.startswith("cite") or name == "citation"):
-            continue
+        is_cite = name.startswith("cite") or name == "citation"
         for pname in _DATE_PARAMS:
             if not tmpl.has(pname):
                 continue
@@ -125,12 +187,15 @@ def fix_archive_dates(text: str) -> tuple[str, int]:
             raw = str(param.value)
             current = raw.strip()
             iso = None
-            if pname in ("archive-date", "archivedate") and tmpl.has("archive-url"):
+            if is_cite and pname in ("archive-date", "archivedate") and tmpl.has("archive-url"):
                 wb = _WAYBACK_RE.search(str(tmpl.get("archive-url").value))
                 if wb:
                     iso = "-".join(wb.groups())
-            if iso is None:
+            if iso is None and is_cite:
                 iso = _iso_from_english(current)
+            # Month-only dates crash any template that feeds |date= to #time
+            # ({{Citim i duhur|date=Shtator 2023}} as much as a cite template),
+            # so the English-form restoration applies to every template.
             if iso is None and (sq := _SQ_MONTH_ONLY_RE.match(raw)) and sq.group(2).lower() in _SQ_MONTHS:
                 # An Albanian month name in a month-only date crashes CS1; restore the English form.
                 param.value = f"{sq.group(1)}{_SQ_MONTHS[sq.group(2).lower()]}{sq.group(3)}{sq.group(4)}"
@@ -147,11 +212,106 @@ def fix_archive_dates(text: str) -> tuple[str, int]:
     return str(code), fixed
 
 
+def fix_common_qa_markup(text: str) -> tuple[str, int]:
+    """Repair deterministic QA defects that the translation model repeatedly
+    reintroduces.
+
+    This deliberately handles only mechanical transformations.  It does not
+    invent citation facts: when an archive URL contains its original URL we
+    restore that URL; otherwise invalid archive/access-date qualifiers are
+    removed from the citation.  Hatnotes are rewritten into sqwiki's generic
+    ``Hatnote`` form when the model nested ``{{ill}}``/wikilinks in a wrapper
+    template, which sqwiki's wrapper templates do not accept.
+    """
+    fixed = 0
+
+    # A frequent one-character model failure is ``[[target|label]``.  Only
+    # touch the unambiguous case where the article has exactly one fewer
+    # closing link delimiter and the candidate contains no nested link.
+    if text.count("[[") == text.count("]]" ) + 1:
+        text, n = _SINGLE_LINK_CLOSE_RE.subn(lambda m: m.group(1) + "]" + m.group(2), text)
+        fixed += n
+
+    # A Markdown code fence line (```, ```wikitext) is chat formatting the
+    # model wrapped around a chunk; it renders as literal backticks (found in
+    # 21 saved articles).
+    text, n = re.subn(r"^```[\w-]*[ \t]*\n?", "", text, flags=re.MULTILINE)
+    fixed += n
+
+    # ``{{Shih edhe}}`` is an English-ish model invention; the target wiki's
+    # established wrapper is ``{{Shiko gjithashtu}}``.
+    text, n = re.subn(r"\{\{\s*Shih edhe\s*(?=\|)", "{{Shiko gjithashtu", text, flags=re.IGNORECASE)
+    fixed += n
+
+    try:
+        code = mwp.parse(text)
+        for tmpl in list(code.filter_templates(recursive=True)):
+            name = str(tmpl.name).strip().casefold()
+            if name not in _HATNOTE_NAMES:
+                continue
+            values = [str(param.value).strip() for param in tmpl.params]
+            if not any("{{ill" in value.casefold() or "[[" in value for value in values):
+                continue
+            label = _HATNOTE_LABELS.get(name, "Shih edhe")
+            body = " dhe ".join(value for value in values if value)
+            replacement = mwp.parse(f"{{{{Hatnote|{label}: {body}}}}}")
+            code.replace(tmpl, replacement)
+            fixed += 1
+        text = str(code)
+    except Exception:
+        # An article with an unrelated unbalanced delimiter may not parse
+        # cleanly.  Leave it for the structural repair path rather than
+        # risking a broad regex rewrite.
+        pass
+
+    # Repair citations whose archive metadata survived translation but whose
+    # real URL was dropped.  A citation with no recoverable URL cannot retain
+    # these qualifiers without producing a live CS1 error.
+    try:
+        code = mwp.parse(text)
+        for tmpl in code.filter_templates(recursive=True):
+            name = str(tmpl.name).strip().casefold()
+            if not (name.startswith("cite") or name == "citation"):
+                continue
+            has_url = any(
+                tmpl.has(p) and str(tmpl.get(p).value).strip()
+                for p in ("url", "chapter-url", "entry-url", "contribution-url", "section-url")
+            )
+            if has_url or not any(tmpl.has(p) for p in ("archive-url", "archive-date", "access-date")):
+                continue
+            archive = str(tmpl.get("archive-url").value) if tmpl.has("archive-url") else ""
+            match = _WAYBACK_ORIGINAL_RE.search(archive)
+            if match:
+                tmpl.add("url", match.group("url"), before=0)
+                fixed += 1
+            else:
+                for param in ("archive-url", "archive-date", "access-date"):
+                    if tmpl.has(param):
+                        tmpl.remove(param)
+                        fixed += 1
+        text = str(code)
+    except Exception:
+        pass
+
+    return text, fixed
+
+
 _AS_OF_RE = re.compile(r"\{\{\s*as of\s*\|([^{}]*)\}\}", re.IGNORECASE)
 _AS_OF_DATE_RE = re.compile(
-    r"^\s*(?:(\d{1,2})\s+)?([A-Za-z]+)\.?(?:\s+(\d{1,2})\s*,)?\s+(\d{4})\s*$"
-    r"|^\s*(\d{4})\s+([A-Za-z]+)\s*$"
+    r"^\s*(?:(\d{1,2})\s+)?([^\W\d_]+)\.?(?:\s+(\d{1,2})\s*,)?\s+(\d{4})\s*$"
+    r"|^\s*(\d{4})\s+([^\W\d_]+)\s*$"
 )
+
+
+def _as_of_month(name: str) -> int | None:
+    """English month name/abbreviation, or an Albanian one (bare or
+    definite: 'qershor'/'qershori'), as the model sometimes translates the
+    month inside {{As of|qershor 2023}}."""
+    lower = name.lower()
+    for candidate in (lower, lower[:-1] if lower.endswith("i") else lower):
+        if candidate in _SQ_MONTHS:
+            return _EN_MONTH_NAMES.index(_SQ_MONTHS[candidate]) + 1
+    return _month(name)
 _SQ_MONTH_NOM = "janari shkurti marsi prilli maji qershori korriku gushti shtatori tetori nëntori dhjetori".split()
 _TRAILING_NOISE_RE = re.compile(
     r"(?:\s|<ref[^>]*/>|<ref[^>]*>(?:(?!</ref>).)*</ref>|\{\{\s*sfn\|[^{}]*\}\})+\Z", re.IGNORECASE | re.DOTALL
@@ -176,14 +336,14 @@ def fix_as_of(text: str) -> tuple[str, int]:
         if pos and pos[0].isdigit():
             year = pos[0]
             if len(pos) > 1 and pos[1]:
-                mon = int(pos[1]) if pos[1].isdigit() else _month(pos[1])
+                mon = int(pos[1]) if pos[1].isdigit() else _as_of_month(pos[1])
             if len(pos) > 2 and pos[2].isdigit():
                 day = int(pos[2])
         elif pos and (dm := _AS_OF_DATE_RE.match(pos[0])):
             if dm.group(5):
-                year, mon = dm.group(5), _month(dm.group(6))
+                year, mon = dm.group(5), _as_of_month(dm.group(6))
             else:
-                year, mon = dm.group(4), _month(dm.group(2))
+                year, mon = dm.group(4), _as_of_month(dm.group(2))
                 day = int(dm.group(1) or dm.group(3) or 0) or None
         else:
             return m.group(0)
@@ -204,6 +364,228 @@ def fix_as_of(text: str) -> tuple[str, int]:
         return "{{As of|" + "|".join(parts) + "}}"
 
     return _AS_OF_RE.sub(repl, text), fixed
+
+
+_DATE_AND_AGE_RE = re.compile(r"\{\{\s*((?:birth|death) date and age)\s*\|([^{}]*)\}\}", re.IGNORECASE)
+
+
+def fix_date_and_age_order(text: str) -> tuple[str, int]:
+    """sqwiki's {{birth date and age}} and {{death date and age}} take
+    day|month|year, the reverse of enwiki: `{{death date and age|1945|4|12|
+    1882|1|30}}` renders "Gabim: Nevojitet datë e vlefshme vdekjeje" while
+    `|12|4|1945|30|1|1882` renders "12 prill 1945 (63 vjeç)" (confirmed
+    with action=parse 2026-12-07; found on Franklin D. Roosevelt, Frida Kahlo
+    and Margaret Hamilton). A call whose first positional parameter is a
+    year has each year|month|day triple reversed; named parameters such as
+    df= are kept."""
+    fixed = 0
+
+    def repl(m: re.Match) -> str:
+        nonlocal fixed
+        parts = m.group(2).split("|")
+        pos = [i for i, x in enumerate(parts) if "=" not in x]
+        values = [parts[i].strip() for i in pos]
+        if not values or not re.fullmatch(r"\d{3,4}", values[0]) or len(values) % 3 or not all(v.isdigit() for v in values):
+            return m.group(0)
+        reordered = []
+        for k in range(0, len(values), 3):
+            y, mo, d = values[k : k + 3]
+            reordered += [d, mo, y]
+        for i, v in zip(pos, reordered):
+            parts[i] = v
+        fixed += 1
+        return "{{" + m.group(1) + "|" + "|".join(parts) + "}}"
+
+    return _DATE_AND_AGE_RE.sub(repl, text), fixed
+
+
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_PURE_NUMBER_RE = re.compile(r"^[\d.,\s\u00a0\u202f]*\d[\d.,\s\u00a0\u202f]*$")
+
+
+def _infobox_param_values(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for tmpl in mwp.parse(text).filter_templates(recursive=False):
+        if not str(tmpl.name).strip().casefold().startswith("infobox"):
+            continue
+        for param in tmpl.params:
+            values.setdefault(str(param.name).strip(), str(param.value).strip())
+    return values
+
+
+def restore_numeric_infobox_params(text: str, source_text: str) -> tuple[str, int]:
+    """Infobox numbers localized into Albanian format break the infobox:
+    `|Gini = 27,6` renders "Error: Invalid Gini value", `|HDI = 0,763`
+    "Invalid HDI value", and `|area_km2 = 1.648.195` is read as 1.648 km²
+    by the density arithmetic (found on Argentina, Iran, Mexico, Sudan,
+    Philippines, Poland, Algeria and Hong Kong). Every infobox parameter
+    whose source value is a bare number gets that value back when the
+    translation holds the same digits with different separators. A changed
+    number is left alone: it may be a deliberate update."""
+    source_values = {k: _COMMENT_RE.sub("", v).strip() for k, v in _infobox_param_values(source_text).items()}
+    if not source_values:
+        return text, 0
+    code = mwp.parse(text)
+    fixed = 0
+    for tmpl in code.filter_templates(recursive=False):
+        if not str(tmpl.name).strip().casefold().startswith("infobox"):
+            continue
+        for param in tmpl.params:
+            src = source_values.get(str(param.name).strip())
+            raw = str(param.value)
+            # A trailing <!--number only--> comment (Cuba's Gini) is kept but not compared.
+            value = _COMMENT_RE.sub("", raw).strip()
+            if not src or value == src or not _PURE_NUMBER_RE.match(src) or not _PURE_NUMBER_RE.match(value):
+                continue
+            if re.sub(r"\D", "", value) != re.sub(r"\D", "", src):
+                continue
+            param.value = raw.replace(value, src, 1)
+            fixed += 1
+    return str(code), fixed
+
+
+async def link_existing_dalloje_targets(
+    text: str, existing_pages: Callable[[list[str]], Awaitable[dict[str, bool]]]
+) -> tuple[str, int]:
+    """`{{Dalloje|Title}}` whose titles all exist on the target wiki becomes
+    `{{Dalloje|text=[[A]] ose [[B]]}}`. sqwiki's Dalloje links a positional
+    title itself, so the rendered page is the same, but the bare form is
+    indistinguishable from a missing, unlinked target and was flagged by
+    qa_hatnote_bare_target on Capital punishment and Philippines, holding
+    finished articles back. Missing titles are left for the QA check."""
+    code = mwp.parse(text)
+    calls = []
+    for tmpl in code.filter_templates(recursive=False):
+        if str(tmpl.name).strip().casefold() not in ("dalloje", "distinguish"):
+            continue
+        if any(p.showkey for p in tmpl.params):
+            continue
+        titles = [str(p.value).strip() for p in tmpl.params]
+        if titles and all(t and "{{" not in t and "[[" not in t for t in titles):
+            calls.append((tmpl, titles))
+    if not calls:
+        return text, 0
+    exists = await existing_pages(sorted({t for _, titles in calls for t in titles}))
+    fixed = 0
+    for tmpl, titles in calls:
+        if not all(exists.get(t) for t in titles):
+            continue
+        links = " ose ".join(f"[[{t}]]" for t in titles)
+        code.replace(tmpl, f"{{{{{str(tmpl.name).strip()}|text={links}}}}}")
+        fixed += 1
+    return str(code), fixed
+
+
+def _cite_tweet_to_cite_web(tmpl) -> None:
+    """In place: {{cite tweet|user=U|number=N|...}} -> {{cite web|url=https://twitter.com/U/status/N|website=X (Twitter)|...}}."""
+    user = str(tmpl.get("user").value).strip() if tmpl.has("user") else ""
+    number = str(tmpl.get("number").value).strip() if tmpl.has("number") else ""
+    tmpl.name = "cite web"
+    if not (tmpl.has("url") and str(tmpl.get("url").value).strip()) and user and number:
+        tmpl.add("url", f"https://twitter.com/{user}/status/{number}", before=tmpl.params[0] if tmpl.params else None)
+    if user and not tmpl.has("author"):
+        tmpl.add("author", f"@{user}")
+    for param in ("user", "number", "retweet", "link", "author-link"):
+        if tmpl.has(param) and param != "author-link":
+            tmpl.remove(param)
+    if not tmpl.has("website"):
+        tmpl.add("website", "X (Twitter)")
+
+
+_PUSHPIN_PARAMS = ("pushpin_map", "map_type", "location_map")
+
+
+async def prune_missing_pushpin_maps(
+    text: str, existing_pages: Callable[[list[str]], Awaitable[dict[str, bool]]]
+) -> tuple[str, int]:
+    """`|pushpin_map = West Bengal#India#Asia` tries each map in turn, but
+    sqwiki's Module:Location map throws "Unable to find the specified
+    location map definition" on the first one whose data page is missing
+    instead of falling through (Kolkata, Lagos: no India, West Bengal,
+    Nigeria or Nigeria Lagos maps on sqwiki; Asia and Africa exist). Missing
+    alternatives are dropped; if none exists the value is emptied, which
+    hides the map."""
+    code = mwp.parse(text)
+    targets = []
+    for tmpl in code.filter_templates(recursive=False):
+        if not str(tmpl.name).strip().casefold().startswith("infobox"):
+            continue
+        for pname in _PUSHPIN_PARAMS:
+            if tmpl.has(pname):
+                raw = str(tmpl.get(pname).value)
+                names = [n.strip() for n in raw.split("#") if n.strip()]
+                if names and all("{" not in n and "[" not in n for n in names):
+                    targets.append((tmpl.get(pname), raw, names))
+    if not targets:
+        return text, 0
+    pages = sorted({f"Moduli:Location map/data/{n}" for _, _, names in targets for n in names})
+    exists = await existing_pages(pages)
+    fixed = 0
+    for param, raw, names in targets:
+        kept = [n for n in names if exists.get(f"Moduli:Location map/data/{n}")]
+        if kept == names:
+            continue
+        param.value = raw[: len(raw) - len(raw.lstrip())] + "#".join(kept) + raw[len(raw.rstrip()) :]
+        fixed += 1
+    return str(code), fixed
+
+_MARRIAGE_END_SQ = {"died": "vdekur", "d": "vdekur", "div": "u divorcuan", "divorced": "u divorcuan",
+                    "sep": "u ndanë", "separated": "u ndanë", "annulled": "u anulua"}
+
+
+def replace_templates_with_missing_helpers(text: str) -> tuple[str, int]:
+    """Writes out sqwiki templates whose helpers are missing on sqwiki, so they
+    render a red "Stampa:..." link inside the visible text (confirmed with
+    action=parse 2026-12-07):
+
+    * `{{ProQuest|307230206}}` calls the missing Stampa:Catalog lookup link
+      (seven redlinks on Washington, D.C.) -> an external ProQuest link;
+    * `{{Fjalë për fjalë|X}}` / `{{lit|X}}` / `{{literally|X}}` call the
+      missing Stampa:Thinsp and Stampa:Gloss (Zoroastrianism) ->
+      `fjalë për fjalë "X"`;
+    * `{{marriage|Name|1479|1484|end=died}}` calls the missing
+      Stampa:Abbreviation for its "m." label whenever a year is given
+      (Christopher Columbus) -> `Name (m. 1479; vdekur 1484)`.
+
+    Templates missing or broken on sqwiki outright are written out the same way:
+
+    * `{{cite tweet}}` throws on every use -> `{{cite web}}` with the tweet URL
+      (Lagos);
+    * `{{En icon}}`-style `{{xx icon}}` is missing -> `{{Ikonë gjuha|xx}}` (Cuba);
+    * `{{not a typo|X}}` is missing -> X (Free content).
+    """
+    code = mwp.parse(text)
+    fixed = 0
+    for tmpl in list(code.filter_templates(recursive=True)):
+        name = str(tmpl.name).strip().casefold()
+        positional = [str(p.value).strip() for p in tmpl.params if not p.showkey]
+        replacement = None
+        if name == "cite tweet":
+            _cite_tweet_to_cite_web(tmpl)
+            fixed += 1
+            continue
+        if (icon := re.fullmatch(r"([a-z]{2,3}) icon", name)) and not tmpl.params:
+            replacement = f"{{{{Ikonë gjuha|{icon.group(1)}}}}}"
+        elif name in ("not a typo", "notatypo", "proper name", "sic?") and positional:
+            replacement = "".join(positional)
+        elif name == "proquest" and positional:
+            replacement = f"[https://www.proquest.com/docview/{positional[0]} ProQuest {positional[0]}]"
+        elif name in ("fjalë për fjalë", "lit", "literally", "lit.") and positional:
+            replacement = "fjalë për fjalë " + " ose ".join(f'"{v}"' for v in positional if v)
+        elif name == "marriage" and len(positional) >= 2 and positional[1]:
+            label = f"m. {positional[1]}"
+            if len(positional) >= 3 and positional[2]:
+                end = str(tmpl.get("end").value).strip().casefold() if tmpl.has("end") else ""
+                label += f"; {_MARRIAGE_END_SQ[end]} {positional[2]}" if end in _MARRIAGE_END_SQ else f"–{positional[2]}"
+            replacement = f"{positional[0]} ({label})"
+        if replacement is None:
+            continue
+        try:
+            code.replace(tmpl, replacement)
+        except ValueError:
+            continue
+        fixed += 1
+    return str(code), fixed
 
 
 _AGE_RE = re.compile(r"\{\{\s*age in years and days(?: nts)?\s*\|([^{}]*)\}\}", re.IGNORECASE)
@@ -288,6 +670,48 @@ def remove_redirect_hatnotes(text: str) -> tuple[str, int]:
     return _REDIRECT_HATNOTE_RE.subn("", text)
 
 
+_PROJECT_FURNITURE_NAMES = frozenset(
+    {
+        "other uses",
+        "pp-vandalism",
+        "pp-semi-indef",
+        # enwiki spelling/date-format maintenance tags; meaningless on sqwiki.
+        "use british english",
+        "use american english",
+        "use canadian english",
+        "use australian english",
+        "use dmy dates",
+        "use mdy dates",
+        # sqwiki's Portal: namespace is empty, so every {{Portal|...}} (and its
+        # sister templates) renders only red links; drop rather than ship them.
+        "portal",
+        "portal bar",
+        "portale",
+        "portali",
+        "portal/livadhi",
+    }
+)
+
+
+def remove_project_furniture(text: str) -> tuple[str, int]:
+    """Remove English-Wikipedia-only maintenance/disambiguation templates.
+
+    ``{{Other uses}}``, ``{{Pp-vandalism}}``, ``{{Pp-semi-indef}}`` and the
+    ``{{Use British English}}``/``{{Use dmy dates}}`` family are
+    page-management furniture, not article content, and do not belong in translated sqwiki articles.
+    Remove them by template name so harmless whitespace or parameters (such
+    as ``|small=yes``) do not prevent the cleanup.
+    """
+    code = mwp.parse(text)
+    removed = 0
+    for tmpl in list(code.filter_templates(recursive=False)):
+        name = str(tmpl.name).strip().casefold()
+        if name in _PROJECT_FURNITURE_NAMES:
+            code.remove(tmpl)
+            removed += 1
+    return str(code), removed
+
+
 _EXCERPT_RE = re.compile(r"\{\{\s*Excerpt\s*\|([^|{}]+)(?:\|[^{}]*)?\}\}", re.IGNORECASE)
 
 
@@ -300,7 +724,13 @@ async def replace_missing_excerpts(
     """Replace `{{Excerpt|T}}` with a hatnote `{{ill}}` when T is missing on
     the target wiki. The model often 'translates' T into a title that does
     not exist, so the Nth Excerpt is first matched back to the Nth source
-    Excerpt to recover the real source title for the {{ill}}."""
+    Excerpt to recover the real source title for the {{ill}}.
+
+    WARNING: this only swaps the transclusion for a hatnote; it does NOT
+    bring the excerpted text over, so the section is left with no body.
+    qa.py (`qa_empty_section`) flags that outcome and the translation skill
+    requires the excerpt's lead to be fetched and translated. Never treat the
+    hatnote as the finished section (see 'Biological sex' / Raporti gjinor)."""
     source_titles = [m.group(1).strip() for m in _EXCERPT_RE.finditer(source_text)]
     matches = list(_EXCERPT_RE.finditer(text))
     if not matches:

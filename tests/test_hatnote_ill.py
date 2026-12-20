@@ -54,3 +54,16 @@ def test_target_already_written_as_ill_is_not_double_wrapped():
         "{{Hatnote|Shih edhe: {{ill|Lagjet e varfra|en|Slums}} dhe {{ill|Fëmijët|en|Street children}}}}"
     )
     assert converted == ["Fëmijët"]
+
+
+def test_plain_text_hatnote_written_by_the_model_gets_an_ill():
+    # Regression (ALS): {{Hatnote|Shih edhe: plain}} stayed unlinked.
+    text = "{{Hatnote|Shih edhe: Sëmundjet e neuroneve motorikë}}"
+    patched, converted = _run(text, "{{See also|Motor neuron diseases}}", set())
+    assert patched == "{{Hatnote|Shih edhe: {{ill|Sëmundjet e neuroneve motorikë|en|Motor neuron diseases}}}}"
+    assert converted == ["Sëmundjet e neuroneve motorikë"]
+
+
+def test_plain_text_hatnote_with_existing_target_is_left_alone():
+    text = "{{Hatnote|Shih edhe: Londra}}"
+    assert _run(text, "{{See also|London}}", {"Londra"}) == (text, [])

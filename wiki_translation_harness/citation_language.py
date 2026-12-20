@@ -385,6 +385,13 @@ def fix_sfn_param_names(wikitext: str) -> SfnParamFixResult:
 
     renamed: dict[str, str] = {}
     for tmpl in templates:
+        # sqwiki short-footnote templates do not accept |language= (unlike
+        # bibliography citation templates); it triggers a live preview warning.
+        for param in list(tmpl.params):
+            if str(param.name).strip().lower() == "language":
+                renamed["|language="] = "removed unsupported parameter"
+                tmpl.remove(param.name)
+
         # Fix named params: |f= -> |p=, |ff= -> |pp=
         for param in tmpl.params:
             name = str(param.name).strip().lower()

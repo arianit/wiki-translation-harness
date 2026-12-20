@@ -25,6 +25,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -117,18 +119,34 @@ def seconds_until_limit_reset(text: str, now: datetime | None = None) -> float |
     return wait if wait <= _MAX_LIMIT_WAIT_S else None
 
 
+_limit_wait_listeners: set[Callable[[float], None]] = set()
+
+
+@contextmanager
+def observe_limit_waits(listener: Callable[[float], None]) -> Iterator[None]:
+    _limit_wait_listeners.add(listener)
+    try:
+        if _limit_wait_until > time.monotonic():
+            listener(_limit_wait_until)
+        yield
+    finally:
+        _limit_wait_listeners.remove(listener)
+
+
 async def _wait_for_limit_reset(wait_s: float, message: str) -> None:
     """Sleep until the limit resets. Concurrent callers share one deadline so
     they log once and all wake together."""
     global _limit_wait_until
     loop_now = time.monotonic()
     deadline = loop_now + wait_s
-    if deadline > _limit_wait_until + 60:
-        _limit_wait_until = deadline
+    if _limit_wait_until <= loop_now or deadline > _limit_wait_until + 60:
         _logger.warning(
             "Claude Code usage limit hit (%s). Waiting %.0f min until it resets, then retrying.",
             message.strip(), wait_s / 60,
         )
+        _limit_wait_until = deadline
+        for listener in tuple(_limit_wait_listeners):
+            listener(deadline)
     remaining = _limit_wait_until - time.monotonic()
     if remaining > 0:
         await asyncio.sleep(remaining)

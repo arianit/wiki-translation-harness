@@ -10,10 +10,13 @@ import asyncio
 import html
 import logging
 import re
+import time
+from difflib import SequenceMatcher
 
 import httpx
 
 from wiki_translation_harness.cache import TranslationCache, VerificationCache
+from wiki_translation_harness.claude_code_client import observe_limit_waits
 from wiki_translation_harness.resume import checkpoint_input, input_key, record_attempt, unfinished_inputs
 from wiki_translation_harness.config import (
     default_model_for_provider,
@@ -39,10 +42,18 @@ from wiki_translation_harness.mediawiki import MediaWikiClient, MediaWikiClientP
 from wiki_translation_harness.layout_fixes import (
     blank_line_before_headings,
     fix_archive_dates,
+    fix_common_qa_markup,
     expand_age_templates,
     fix_as_of,
+    fix_date_and_age_order,
+    prune_missing_pushpin_maps,
+    link_existing_dalloje_targets,
+    replace_templates_with_missing_helpers,
+    restore_numeric_infobox_params,
     fix_cs1_agency,
     fix_wayback_urls,
+    fix_ill_titles_with_equals,
+    remove_project_furniture,
     remove_redirect_hatnotes,
     replace_missing_excerpts,
     unnest_ill_in_wikilinks,
@@ -50,10 +61,12 @@ from wiki_translation_harness.layout_fixes import (
 from wiki_translation_harness.hatnote_ill import add_ill_to_hatnotes
 from wiki_translation_harness.ref_template import expand_r_definitions
 from wiki_translation_harness.reference_fixes import (
+    add_missing_ref_group_renderers,
     collapse_conflicting_ref_definitions,
     collapse_duplicate_list_defined_refs,
     drop_stray_reference_lists,
     drop_unsupported_ref_reuses,
+    drop_unused_list_ref_definitions,
     extend_references_block_over_trailing_defs,
     merge_split_references_blocks,
     restore_orphaned_ref_definitions,
@@ -90,9 +103,10 @@ from wiki_translation_harness.qa import run_qa_checks
 from wiki_translation_harness.report import ArticleReportData, build_article_report, save_report
 from wiki_translation_harness.repair import repair_chunk, repair_chunk_semantic
 from wiki_translation_harness.review import review_article
-from wiki_translation_harness.review_queue import record_needs_human_review
+from wiki_translation_harness.review_queue import clear_needs_human_review, record_needs_human_review
 from wiki_translation_harness.skill_loader import SkillContent, load_skill
 from wiki_translation_harness.source_templates import expand_italian_data_templates
+from wiki_translation_harness.source_templates import expand_source_excerpts
 from wiki_translation_harness.sources import ArticleInput, load_article_source
 from wiki_translation_harness.statistics import StatsTracker
 from wiki_translation_harness.translator import (
@@ -128,6 +142,17 @@ def _chunk_for_line(spans: list[tuple[Chunk, int, int]], line_number: int | None
         if start <= line_number <= end:
             return chunk
     return None
+
+
+def _assembly_line_map(raw: str, processed: str) -> dict[int, int]:
+    """Map validated lines back to the raw chunk assembly."""
+    mapping: dict[int, int] = {}
+    matcher = SequenceMatcher(None, raw.split("\n"), processed.split("\n"), autojunk=False)
+    for tag, raw_start, raw_end, final_start, final_end in matcher.get_opcodes():
+        if tag == "equal" or (tag == "replace" and raw_end - raw_start == final_end - final_start):
+            for offset in range(final_end - final_start):
+                mapping[final_start + offset + 1] = raw_start + offset + 1
+    return mapping
 
 
 # MediaWiki's Cite extension doesn't echo the offending <ref name="X"> tag
@@ -182,6 +207,7 @@ async def _validate_assembled(
     article_title: str,
     live_validate: bool,
     live_validate_timeout_s: float,
+    source_text: str = "",
 ) -> list[ValidationIssue]:
     """Static checks (validator.py) always run; the live parse-API checks
     (live_validator.py) are an optional enhancement, same treatment as
@@ -191,7 +217,7 @@ async def _validate_assembled(
     issues = list(validate_wikitext(text).issues)
     # Mandatory wikiqa checks (qa.py): never gated on config, and run on
     # every assembly/review round so repair sees them like any other finding.
-    issues.extend(run_qa_checks(text))
+    issues.extend(run_qa_checks(text, source_text))
     if live_validate:
         try:
             live_result = await asyncio.wait_for(
@@ -214,6 +240,17 @@ def normalize_quote_templates(text: str) -> str:
     trigger unexpanded template warnings if left unexpanded.
     """
     return _QUOTE_TEMPLATE_RE.sub(r"\g<1>", text)
+
+
+_DOUBLE_QUOTE_VARIANTS_RE = re.compile("[«»„“”]")
+
+
+def normalize_double_quotes(text: str) -> str:
+    """sqwiki writes quotations with plain straight double quotes, as English
+    does ("Djalli ideal"), never guillemets («Djalli ideal») or German-style
+    („Djalli ideal“) marks. Single curly marks (‘ ’) are left alone: ’ is
+    also the apostrophe."""
+    return _DOUBLE_QUOTE_VARIANTS_RE.sub('"', text)
 
 
 async def post_process_assembled(
@@ -340,6 +377,7 @@ async def post_process_assembled(
             logger.warning("Short-footnote dedup failed for %r: %s", source_title, exc)
 
     text = normalize_quote_templates(text)
+    text = normalize_double_quotes(text)
 
     # Group names first: drop_stray_reference_lists counts renderers
     # per source group name.
@@ -388,6 +426,25 @@ async def post_process_assembled(
         except Exception as exc:
             logger.warning("Excerpt target check failed for %r: %s", source_title, exc)
 
+    if target_mw_client is not None:
+        try:
+            text, dalloje = await link_existing_dalloje_targets(text, target_mw_client.existing_pages)
+            if dalloje:
+                logger.info("Linked %d {{Dalloje}} target(s) that exist on the target wiki in %r", dalloje, source_title)
+        except Exception as exc:
+            logger.warning("Dalloje target check failed for %r: %s", source_title, exc)
+
+    if target_mw_client is not None:
+        try:
+            text, maps = await prune_missing_pushpin_maps(text, target_mw_client.existing_pages)
+            if maps:
+                logger.info("Dropped location maps missing on the target wiki from %d infobox param(s) in %r", maps, source_title)
+        except Exception as exc:
+            logger.warning("pushpin map check failed for %r: %s", source_title, exc)
+
+    text, ill_equals_fixed = fix_ill_titles_with_equals(text)
+    if ill_equals_fixed:
+        logger.info("Numbered %d malformed {{ill}} call(s) with equals signs in %r", ill_equals_fixed, source_title)
     text, unnested = unnest_ill_in_wikilinks(text)
     if unnested:
         logger.info("Unnested %d {{ill}} from inside a wikilink in %r", unnested, source_title)
@@ -407,14 +464,45 @@ async def post_process_assembled(
     except Exception as exc:
         logger.warning("archive-date fix failed for %r: %s", source_title, exc)
     try:
+        text, qa_markup_fixed = fix_common_qa_markup(text)
+        if qa_markup_fixed:
+            logger.info("Applied %d deterministic QA markup fix(es) in %r", qa_markup_fixed, source_title)
+    except Exception as exc:
+        logger.warning("common QA markup fix failed for %r: %s", source_title, exc)
+    try:
         text, as_of_fixed = fix_as_of(text)
         if as_of_fixed:
             logger.info("Normalised %d {{As of}} call(s) in %r", as_of_fixed, source_title)
     except Exception as exc:
         logger.warning("As of fix failed for %r: %s", source_title, exc)
+    try:
+        text, date_ages = fix_date_and_age_order(text)
+        if date_ages:
+            logger.info("Reordered %d birth/death date-and-age call(s) to day|month|year in %r", date_ages, source_title)
+    except Exception as exc:
+        logger.warning("date-and-age order fix failed for %r: %s", source_title, exc)
+    try:
+        text, numbers = restore_numeric_infobox_params(text, source_text)
+        if numbers:
+            logger.info("Restored %d localized infobox number(s) to the source form in %r", numbers, source_title)
+    except Exception as exc:
+        logger.warning("infobox number restore failed for %r: %s", source_title, exc)
+    try:
+        text, helpers = replace_templates_with_missing_helpers(text)
+        if helpers:
+            logger.info("Wrote out %d template(s) with helpers missing on sqwiki in %r", helpers, source_title)
+    except Exception as exc:
+        logger.warning("missing-helper template fix failed for %r: %s", source_title, exc)
     text, redirects = remove_redirect_hatnotes(text)
     if redirects:
         logger.info("Removed %d {{Redirect}} hatnote(s) from %r", redirects, source_title)
+    text, project_furniture = remove_project_furniture(text)
+    if project_furniture:
+        logger.info(
+            "Removed %d project-furniture template(s) from %r",
+            project_furniture,
+            source_title,
+        )
     text, ages = expand_age_templates(text)
     if ages:
         logger.info("Expanded %d {{Age in years and days}} call(s) in %r", ages, source_title)
@@ -467,6 +555,16 @@ async def post_process_assembled(
             "Collapsed repeated definitions of %d ref name(s) the model translated differently in %r: %s",
             len(collapsed_defs), source_title, collapsed_defs,
         )
+
+    text, unused_refs = drop_unused_list_ref_definitions(text)
+    if unused_refs:
+        logger.info("Removed %d unused list-defined reference(s) in %r", unused_refs, source_title)
+    text, added_renderers = add_missing_ref_group_renderers(text)
+    if added_renderers:
+        logger.info("Added %d missing grouped reference list(s) in %r", added_renderers, source_title)
+    # Source citation definitions restored above can carry month-only dates.
+    if restored_refs:
+        text, _ = fix_archive_dates(text)
 
     return text, citation_languages_filled
 
@@ -531,13 +629,15 @@ async def run_assembly_repair(
     removed_comments = reconcile_chunk_comments(chunks)
     assembled = await _post_process(assemble_chunks(chunks))
     combined_issues = await _validate_assembled(
-        assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s
+        assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s,
+        source.wikitext,
     )
 
     rounds_used = 0
     while combined_issues and rounds_used < config.max_assembly_repair_rounds:
         rounds_used += 1
-        _, spans = assemble_chunks_with_spans(chunks)
+        raw, spans = assemble_chunks_with_spans(chunks)
+        line_map = _assembly_line_map(raw, assembled)
 
         localized: dict[int, list[str]] = {}
         unlocalized: list[tuple[ValidationIssue, str]] = []
@@ -546,7 +646,7 @@ async def run_assembly_repair(
             text_line = f"{finding['severity']}: {finding['explanation']}"
             if finding["snippet"]:
                 text_line += f" (near: {finding['snippet']})"
-            chunk = _chunk_for_line(spans, issue.line_number)
+            chunk = _chunk_for_line(spans, line_map.get(issue.line_number))
             if chunk is not None:
                 localized.setdefault(id(chunk), []).append(text_line)
             else:
@@ -630,6 +730,7 @@ async def run_assembly_repair(
                         pricing,
                         on_retry=on_retry,
                         qa_skill=qa_skill,
+                        source_text=chunk.text,
                     )
                     stats.record_usage(config.model, repair_result)
                     chunk.translated_text = repair_result.text
@@ -666,14 +767,16 @@ async def run_assembly_repair(
         removed_comments.extend(reconcile_chunk_comments(chunks))
         assembled = await _post_process(assemble_chunks(chunks))
         combined_issues = await _validate_assembled(
-            assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s
+            assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s,
+            source.wikitext,
         )
 
     return assembled, combined_issues, rounds_used, citation_languages_filled, removed_comments
 
 
 def _localize_review_issues(
-    issues: list[ValidationIssue], assembled: str, spans: list[tuple[Chunk, int, int]]
+    issues: list[ValidationIssue], assembled: str, spans: list[tuple[Chunk, int, int]],
+    line_map: dict[int, int] | None = None,
 ) -> tuple[dict[int, list[str]], list[str]]:
     """Same chunk-localization strategy as run_assembly_repair's own loop
     (via _chunk_for_line), except a review finding has no wikitext
@@ -698,6 +801,8 @@ def _localize_review_issues(
             if offset != -1:
                 line_number = assembled.count("\n", 0, offset) + 1
 
+        if line_map is not None and line_number is not None:
+            line_number = line_map.get(line_number)
         chunk = _chunk_for_line(spans, line_number)
         if chunk is not None:
             localized.setdefault(id(chunk), []).append(text_line)
@@ -795,6 +900,7 @@ async def _repair_chunk_for_review(
         review_pricing,
         on_retry=on_retry,
         qa_skill=qa_skill,
+        source_text=chunk.text,
     )
 
 
@@ -867,7 +973,8 @@ async def run_review_pass(
     assembled = initial_assembled
     review_findings = await _run_review_call(assembled)
     structural_issues = await _validate_assembled(
-        assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s
+        assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s,
+        source.wikitext,
     )
     combined = structural_issues + review_findings
 
@@ -884,13 +991,14 @@ async def run_review_pass(
     rounds_used = 0
     while combined and rounds_used < config.review_max_repair_attempts:
         rounds_used += 1
-        _, spans = assemble_chunks_with_spans(chunks)
+        raw, spans = assemble_chunks_with_spans(chunks)
+        line_map = _assembly_line_map(raw, assembled)
         # Structural errors and review findings are localized separately: the
         # review findings are about wording, so they go to the semantic repair
         # prompt (source shown, rewording allowed); a chunk with only
         # structural errors keeps the syntax-only prompt that forbids rewording.
-        structural_localized, structural_broadcast = _localize_review_issues(structural_issues, assembled, spans)
-        review_localized, review_broadcast = _localize_review_issues(review_findings, assembled, spans)
+        structural_localized, structural_broadcast = _localize_review_issues(structural_issues, assembled, spans, line_map)
+        review_localized, review_broadcast = _localize_review_issues(review_findings, assembled, spans, line_map)
 
         consistency = _consistency_directives(review_findings, chunks)
         for chunk in chunks:
@@ -925,7 +1033,8 @@ async def run_review_pass(
             target_mw_client, source.source_lang,
         )
         structural_issues = await _validate_assembled(
-            assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s
+            assembled, target_mw_client, source.title, config.live_validate, config.live_validate_timeout_s,
+            source.wikitext,
         )
         review_findings = await _run_review_call(assembled)
         combined = structural_issues + review_findings
@@ -961,6 +1070,12 @@ async def _plan_article(
         except Exception as exc:
             logger.error("Failed to fetch %r (lang=%s): %s", item.title, effective_lang, exc)
             return None
+
+        if re.search(r"\{\{\s*excerpt\b", source.wikitext, re.IGNORECASE):
+            expanded, excerpt_count = await expand_source_excerpts(source.wikitext, source.title, mw_client)
+            if excerpt_count:
+                source = source.model_copy(update={"wikitext": expanded})
+                logger.info("Expanded %d source excerpt(s) in %r", excerpt_count, source.title)
 
         normalized_wikitext, aliased = normalize_notelist_aliases(source.wikitext)
         if aliased:
@@ -1391,7 +1506,7 @@ class _ArticleRunner:
         # Final mandatory QA gate (qa.py): the review pass may have
         # rewritten chunks after the last assembly-level QA round, and
         # a review-flagged article is saved anyway -- a QA defect never is.
-        qa_issues = run_qa_checks(assembled)
+        qa_issues = run_qa_checks(assembled, source.wikitext)
         if qa_issues:
             stats.articles_needs_human_review += 1
             stats.article_results[source.title] = "needs_human_review"
@@ -1426,13 +1541,29 @@ class _ArticleRunner:
             except Exception as exc:
                 logger.warning("Glossary for %r failed, translating without it: %s", source.title, exc)
 
-        # Execute chunk translation with overall article timeout
+        # Articles share worker slots, so a quota wait can also block an
+        # article whose chunks have not reached the Claude client yet.
+        timeout = asyncio.timeout(self.config.article_timeout_s)
+        covered_until = 0.0
+
+        def extend_for_quota_wait(reset_at: float) -> None:
+            nonlocal covered_until
+            deadline = timeout.when()
+            if deadline is None or timeout.expired():
+                return
+            extra = reset_at - max(time.monotonic(), covered_until)
+            if extra > 0:
+                timeout.reschedule(deadline + extra)
+                covered_until = reset_at
+
         tasks = [
             asyncio.ensure_future(self._translate_chunk(source, chunks, c, facts, article_stats)) for c in chunks
         ]
         try:
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks), timeout=self.config.article_timeout_s)
+                async with timeout:
+                    with observe_limit_waits(extend_for_quota_wait):
+                        await asyncio.gather(*tasks)
             finally:
                 # gather() leaves the other chunks running when one raises
                 # (ArticleLimitExceeded, an unexpected error): stop them, so a
@@ -1442,8 +1573,10 @@ class _ArticleRunner:
                 await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.TimeoutError:
             logger.error(
-                "Article %r translation timed out after %.1f seconds",
-                source.title, self.config.article_timeout_s
+                "Article %r translation timed out after %.1f seconds excluding Claude quota waits "
+                "(%d completed, %d pending at timeout)",
+                source.title, self.config.article_timeout_s, article_stats["chunks_done"],
+                sum(c.status == ChunkStatus.PENDING for c in chunks),
             )
             _fail_pending_chunks(chunks)
             article_stats['failed'] = True
@@ -1628,6 +1761,7 @@ class _ArticleRunner:
             assembled = f"{assembled}\n\n{attribution}"
 
         path = save_article(config.output_dir, source.title, assembled)
+        clear_needs_human_review(config.output_dir, source.title)
         stats.articles_completed += 1
         stats.article_results[source.title] = "completed"
         logger.info("Saved %s", path)
