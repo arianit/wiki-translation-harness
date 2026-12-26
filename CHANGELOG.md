@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Hatnote `{{ill}}` targets are no longer shifted** (`hatnote_ill.add_ill_to_hatnotes`): source and translated hatnotes are paired only within matching sections, not by order across the article.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
