@@ -11,6 +11,7 @@ from wiki_translation_harness.layout_fixes import (
     replace_templates_with_missing_helpers,
     restore_numeric_infobox_params,
     replace_missing_excerpts,
+    fix_ill_category_titles,
     unnest_ill_in_wikilinks,
 )
 
@@ -312,3 +313,11 @@ def test_missing_pushpin_maps_pruned():
     out, n = asyncio.run(prune_missing_pushpin_maps(text, existing))
     assert out == "{{Infobox settlement\n| pushpin_map = Asia\n| x = 1\n}}\n{{Infobox x\n|pushpin_map=}}"
     assert n == 2
+
+
+def test_fix_ill_category_titles():
+    out, n = fix_ill_category_titles("* {{ill|Kategoria:Gjeometrat|en|Category:Geometers}}")
+    assert (out, n) == ("* {{ill|:Kategoria:Gjeometrat|en|Category:Geometers|lt=Gjeometrat}}", 1)
+    out, n = fix_ill_category_titles("{{ill|Category:A|en|Category:A|lt=B}}")
+    assert (out, n) == ("{{ill|:Kategoria:A|en|Category:A|lt=B}}", 1)
+    assert fix_ill_category_titles(out) == (out, 0)

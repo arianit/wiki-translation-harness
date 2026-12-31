@@ -67,3 +67,19 @@ def test_plain_text_hatnote_written_by_the_model_gets_an_ill():
 def test_plain_text_hatnote_with_existing_target_is_left_alone():
     text = "{{Hatnote|Shih edhe: Londra}}"
     assert _run(text, "{{See also|London}}", {"Londra"}) == (text, [])
+
+
+def test_a_hatnote_the_model_dropped_does_not_shift_later_sections():
+    # Regression (Aircraft, Mathematical analysis): pairing by order across the
+    # article gave each later hatnote the previous section's English title.
+    source = "Lead\n== A ==\n{{Main|Rotorcraft}}\nx 1901\n== B ==\n{{Main|Fixed-wing aircraft}}\ny 1902"
+    text = "Hyrje\n== A ==\nx 1901\n== B ==\n{{Kryesor|Avion me krahë fiks}}\ny 1902"
+    patched, _ = _run(text, source, set())
+    assert "{{ill|Avion me krahë fiks|en|Fixed-wing aircraft}}" in patched
+    assert "Rotorcraft" not in patched
+
+
+def test_hatnote_in_a_section_without_a_source_hatnote_is_left_alone():
+    source = "== A ==\n{{Main|X}}\n== B ==\nbody"
+    text = "== A ==\nbody\n== B ==\n{{Kryesor|Y}}"
+    assert _run(text, source, set()) == (text, [])

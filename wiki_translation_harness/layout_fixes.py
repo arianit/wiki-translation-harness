@@ -149,6 +149,28 @@ def unnest_ill_in_wikilinks(text: str) -> tuple[str, int]:
     return text, count + n
 
 
+_ILL_CATEGORY_RE = re.compile(
+    r"(\{\{\s*(?:ill|interlanguage link)\s*\|\s*)(?:category|kategoria)\s*:\s*([^|{}]+?)\s*(\|[^{}]*)\}\}",
+    re.IGNORECASE,
+)
+
+
+def fix_ill_category_titles(text: str) -> tuple[str, int]:
+    """`{{ill|Kategoria:X|en|Category:Y}}` -> `{{ill|:Kategoria:X|en|Category:Y|lt=X}}`.
+
+    Without the leading colon MediaWiki files the page under Kategoria:X instead
+    of linking it, so only "[en]" shows.
+    """
+
+    def repl(m: re.Match) -> str:
+        start, name, rest = m.groups()
+        if not re.search(r"\|\s*lt\s*=", rest):
+            rest += f"|lt={name}"
+        return f"{start}:Kategoria:{name}{rest}}}}}"
+
+    return _ILL_CATEGORY_RE.subn(repl, text)
+
+
 def blank_line_before_headings(text: str) -> tuple[str, int]:
     """Insert an empty line before a heading whose previous line is neither
     blank nor itself a heading. Skips <!-- comments --> and <pre>/<nowiki>."""
