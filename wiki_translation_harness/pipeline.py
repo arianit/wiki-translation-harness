@@ -246,13 +246,34 @@ def normalize_quote_templates(text: str) -> str:
 
 _DOUBLE_QUOTE_VARIANTS_RE = re.compile("[«»„“”]")
 
+# Spans that identify a file or a page rather than being prose: changing a
+# character inside one breaks the image or the link.
+_QUOTE_IDENTIFIER_RE = re.compile(
+    # File names, with or without "File:" (gallery lines, infobox |image=).
+    r"[^|\[\]{}<>=\n]+\.(?:jpe?g|png|gif|svg|tiff?|webp|ogg|oga|ogv|opus|mp3|wav|flac"
+    r"|mid|webm|mp4|pdf|djvu|stl)\b"
+    r"|\[\[[^\[\]|\n]+"  # link target
+    r"|https?://[^\s|\[\]<>{}]+"
+    # {{ill}}: the foreign-language title that follows a language code.
+    r"|\{\{\s*ill\s*\|[^|{}]*\|\s*[a-z]{2,3}(?:-[a-z]+)*\s*\|[^|{}]*",
+    re.IGNORECASE,
+)
+
 
 def normalize_double_quotes(text: str) -> str:
     """sqwiki writes quotations with plain straight double quotes, as English
     does ("Djalli ideal"), never guillemets («Djalli ideal») or German-style
     („Djalli ideal“) marks. Single curly marks (‘ ’) are left alone: ’ is
-    also the apostrophe."""
-    return _DOUBLE_QUOTE_VARIANTS_RE.sub('"', text)
+    also the apostrophe. File names, link targets and URLs are left as they
+    are."""
+    parts: list[str] = []
+    end = 0
+    for match in _QUOTE_IDENTIFIER_RE.finditer(text):
+        parts.append(_DOUBLE_QUOTE_VARIANTS_RE.sub('"', text[end : match.start()]))
+        parts.append(match.group())
+        end = match.end()
+    parts.append(_DOUBLE_QUOTE_VARIANTS_RE.sub('"', text[end:]))
+    return "".join(parts)
 
 
 async def post_process_assembled(

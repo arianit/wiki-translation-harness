@@ -1080,3 +1080,21 @@ def test_missing_group_renderer_is_added_only_once():
     assert count == 1
     assert repaired.endswith('<references group="sources" />\n')
     assert add_missing_ref_group_renderers(repaired) == (repaired, 0)
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "[[File:London MMB »1E6 Lightning.jpg|thumb|",
+        "\nSkeda:Jubilee Campus MMB «62 Melton Hall.jpg|",
+        "|image = Стадион «Лукойл Арена».jpg\n",
+        "[[Michael „Mike“ Example|",
+        "|url=https://example.org/«a» ",
+        "{{ill|Shembull|de|Die „Welle“|lt=",
+    ],
+)
+def test_normalize_double_quotes_leaves_identifiers_alone(identifier):
+    from wiki_translation_harness.pipeline import normalize_double_quotes
+
+    text = identifier + "«Djalli ideal»"
+    assert normalize_double_quotes(text) == identifier + '"Djalli ideal"'
