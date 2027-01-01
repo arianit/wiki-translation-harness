@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 ### Added
 - **Lead image is kept when its template is missing** (`lead_image.add_missing_lead_image`): if a sidebar or infobox such as `{{General geometry}}` does not exist on sqwiki and the lead has no other image, its image and caption are written into the source lead and translated with it.
 
@@ -15,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Disambiguation links are removed from the output** (`layout_fixes.remove_disambiguation_links`): "other uses" hatnotes, `(kthjellim)` list lines and links.
+- **Attribution block** (`report.build_attribution_block`): the talk-page heading is now "Përkthim" and a signature follows `{{Përkthyer nga}}`.
 
 ## [0.5.0] - 2026-12-19
 
