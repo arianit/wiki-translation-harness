@@ -10,6 +10,9 @@ All notable changes to this project will be documented in this file.
 - **Category `{{ill}}` links show their label** (`layout_fixes.fix_ill_category_titles`): the local title gets a leading colon, so the article is no longer filed into a missing category.
 - **Hatnote `{{ill}}` targets are no longer shifted** (`hatnote_ill.add_ill_to_hatnotes`): source and translated hatnotes are paired only within matching sections, not by order across the article.
 
+### Changed
+- **Disambiguation links are removed from the output** (`layout_fixes.remove_disambiguation_links`): "other uses" hatnotes, `(kthjellim)` list lines and links.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

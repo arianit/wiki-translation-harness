@@ -704,6 +704,148 @@ def remove_redirect_hatnotes(text: str) -> tuple[str, int]:
     return _REDIRECT_HATNOTE_RE.subn("", text)
 
 
+_DAB_TITLE_RE = re.compile(
+    r"\((?:disambiguation|kthjellim|shumëkuptim\w*|kuptime të tjera|kthim te kuptimi|zgjidhje drejtshkrimore)\)",
+    re.IGNORECASE,
+)
+_OTHER_USES_RE = re.compile(r"përdorim(?:e|et)?(?: të| e)? tjer[aë]|\bother uses\b", re.IGNORECASE)
+_DAB_PAGE_RE = re.compile(r"\{\{\s*(?:r )?kthjellim\b|^\s*#(?:RIDREJTO|REDIRECT)", re.IGNORECASE | re.MULTILINE)
+_DAB_LINK_RE = re.compile(r"\[\[([^\[\]|]*)(?:\|([^\[\]]*))?\]\]")
+_DAB_ILL_RE = re.compile(r"\{\{\s*ill\s*\|((?:[^{}]|\{\{!\}\})*)\}\}", re.IGNORECASE)
+_DAB_CONNECTORS = frozenset({"dhe", "and"})
+
+
+def _is_dab(value: str) -> bool:
+    return bool(_DAB_TITLE_RE.search(value) or _OTHER_USES_RE.search(value))
+
+
+def _split_clauses(body: str) -> list[str]:
+    """Split hatnote text after a top-level "." or ";" (not inside links/templates)."""
+    parts, depth, start = [], 0, 0
+    for i, char in enumerate(body):
+        if char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+        elif not depth and char in ".;" and body[i + 1 : i + 2] in ("", " "):
+            parts.append(body[start : i + 1])
+            start = i + 1
+    parts.append(body[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _clean_hatnote(tmpl) -> str | None:
+    """Return None to leave `tmpl` alone, "" to delete it, else its new source."""
+    name = str(tmpl.name).strip().casefold()
+    positional = [str(p.value).strip() for p in tmpl.params if not p.showkey]
+    named = [str(p).strip() for p in tmpl.params if p.showkey]
+    head = str(tmpl.name).strip()
+
+    def build(args: list[str]) -> str:
+        return "{{" + "|".join([head, *args, *named]) + "}}"
+
+    if name.startswith("other uses") or name in {"përdorime të tjera", "tjetër përdorim"}:
+        return ""
+    if name in {"about", "ky artikull", "ky artikulli"}:
+        if any(p.showkey and str(p.name).strip().isdigit() for p in tmpl.params):
+            return None
+        if not positional:
+            return ""
+        kept, i = [], 1
+        while i < len(positional):
+            use, pages, i = positional[i], positional[i + 1 : i + 2], i + 2
+            while i + 1 < len(positional) and positional[i].casefold() in _DAB_CONNECTORS:
+                pages.append(positional[i + 1])
+                i += 2
+            real = [page for page in pages if not _is_dab(page)]
+            if _is_dab(use) or (pages and not real):
+                continue
+            kept.append(use)
+            for n, page in enumerate(real):
+                kept += ([positional[i - 2]] if n else []) + [page]
+        # A bare {{About|x}} still links "x (kthjellim)", so it goes too.
+        if not kept:
+            return ""
+        new = [positional[0], *kept]
+        return None if new == positional else build(new)
+    if name in {"for", "dalloje", "distinguish", "shih", "kryesor", "shiko gjithashtu"}:
+        if not positional:
+            return "" if any(_is_dab(n) for n in named) else None
+        lead = positional[:1] if name == "for" else []
+        rest = positional[len(lead) :]
+        real = [v for v in rest if not _is_dab(v) and v.casefold() not in _DAB_CONNECTORS]
+        if not any(_is_dab(v) for v in positional):
+            return None
+        return "" if not real or any(_is_dab(v) for v in lead) else build(lead + real)
+    if name == "hatnote" and len(positional) == 1:
+        clauses = _split_clauses(positional[0])
+        kept = [c for c in clauses if not _is_dab(c)]
+        if len(kept) == len(clauses):
+            return None
+        kept = [c for c in kept if "ridrejt" not in c]
+        # What is left must still point somewhere.
+        if not any("[[" in c or "{{" in c for c in kept):
+            return ""
+        return build([" ".join(kept).rstrip(";")])
+    return None
+
+
+def remove_disambiguation_links(text: str) -> tuple[str, int]:
+    """sqwiki editors delete links to disambiguation pages: drop "other uses"
+    hatnotes (keeping any real targets beside them), "* X (kthjellim)" list
+    lines, and unlink such links in prose. Disambiguation pages themselves are
+    left alone."""
+    if _DAB_PAGE_RE.search(text):
+        return text, 0
+    count = 0
+    code = mwp.parse(text)
+    for tmpl in list(code.filter_templates(recursive=True)):
+        new = _clean_hatnote(tmpl)
+        if new is None:
+            continue
+        marker = "\uE000" if not new else new
+        code.replace(tmpl, marker)
+        count += 1
+    # A deleted hatnote takes its own line with it.
+    text = re.sub(r"(?m)^[ \t]*\uE000[ \t]*\n", "", str(code)).replace("\uE000", "")
+    # An emptied group renders "no hatnotes detected" at the top of the page.
+    text = re.sub(r"(?i)\{\{\s*hatnote group\s*(?:\|\s*)?\}\}[ \t]*\n?", "", text)
+
+    def ill_label(m: re.Match) -> str | None:
+        args = m.group(1).split("|")
+        if not _DAB_TITLE_RE.search(m.group(1)):
+            return None
+        labels = [a.split("=", 1)[1] for a in args if a.strip().startswith("lt=")]
+        return (labels[0] if labels else args[0]).strip()
+
+    def link_label(m: re.Match) -> str | None:
+        if not _DAB_TITLE_RE.search(m.group(1)):
+            return None
+        return (m.group(2) or m.group(1).lstrip(":")).strip()
+
+    lines = []
+    for line in text.split("\n"):
+        if line.startswith("*"):
+            item = line.lstrip("*: ").strip()
+            whole = _DAB_ILL_RE.fullmatch(item) or _DAB_LINK_RE.fullmatch(item)
+            if whole and _DAB_TITLE_RE.search(whole.group(0)):
+                count += 1
+                continue
+        for pattern, label in ((_DAB_ILL_RE, ill_label), (_DAB_LINK_RE, link_label)):
+
+            def repl(m: re.Match, label=label) -> str:
+                nonlocal count
+                new = label(m)
+                if new is None:
+                    return m.group(0)
+                count += 1
+                return _DAB_TITLE_RE.sub("", new).strip()
+
+            line = pattern.sub(repl, line)
+        lines.append(line)
+    return "\n".join(lines), count
+
+
 _PROJECT_FURNITURE_NAMES = frozenset(
     {
         "other uses",

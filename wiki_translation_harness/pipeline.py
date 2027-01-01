@@ -55,6 +55,7 @@ from wiki_translation_harness.layout_fixes import (
     fix_ill_category_titles,
     fix_wayback_urls,
     fix_ill_titles_with_equals,
+    remove_disambiguation_links,
     remove_project_furniture,
     remove_redirect_hatnotes,
     replace_missing_excerpts,
@@ -532,6 +533,9 @@ async def post_process_assembled(
             project_furniture,
             source_title,
         )
+    text, dab_links = remove_disambiguation_links(text)
+    if dab_links:
+        logger.info("Removed %d disambiguation hatnote(s)/link(s) from %r", dab_links, source_title)
     text, ages = expand_age_templates(text)
     if ages:
         logger.info("Expanded %d {{Age in years and days}} call(s) in %r", ages, source_title)

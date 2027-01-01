@@ -316,6 +316,40 @@ def test_missing_pushpin_maps_pruned():
     assert n == 2
 
 
+def test_disambiguation_links_removed():
+    from wiki_translation_harness.layout_fixes import remove_disambiguation_links
+
+    src = (
+        "{{Other uses of|X}}\n{{Ky artikull|detin}}\n"
+        "{{Ky artikull|a|lojën|Bridge (lojë)|përdorime të tjera|Bridge (kthjellim)|dhe|Bridges (kthjellim)}}\n"
+        "{{Dalloje|Lego (kthjellim){{!}}Legos|Laosi}}\n"
+        "{{Hatnote|Ky artikull është për shtetin. Për përdorime të tjera, shihni {{ill|S (kthjellim)|en|S (disambiguation)}}.}}\n"
+        "{{Hatnote|Për shtetin, shih [[P]]. Për përdorime të tjera, shih Aztek.}}\n"
+        "* {{ill|SX (kthjellim)|en|SX (disambiguation)}}\n"
+        "Në [[Schwaben (kthjellim)|Švabi]] dhe {{ill|Aspirimi|en|Aspiration (disambiguation)}}."
+    )
+    out, n = remove_disambiguation_links(src)
+    assert out == (
+        "{{Ky artikull|a|lojën|Bridge (lojë)}}\n{{Dalloje|Laosi}}\n"
+        "{{Hatnote|Për shtetin, shih [[P]].}}\nNë Švabi dhe Aspirimi."
+    )
+    assert n == 9
+
+
+def test_disambiguation_pages_are_left_alone():
+    from wiki_translation_harness.layout_fixes import remove_disambiguation_links
+
+    src = "* [[Ora (kthjellim)]]\n{{Kthjellim}}"
+    assert remove_disambiguation_links(src) == (src, 0)
+
+
+def test_remove_disambiguation_links_drops_an_emptied_hatnote_group():
+    from wiki_translation_harness.layout_fixes import remove_disambiguation_links
+
+    text = "{{Hatnote group|\n{{Other uses}}\n}}\nTeksti."
+    assert remove_disambiguation_links(text)[0].strip() == "Teksti."
+
+
 def test_fix_ill_category_titles():
     out, n = fix_ill_category_titles("* {{ill|Kategoria:Gjeometrat|en|Category:Geometers}}")
     assert (out, n) == ("* {{ill|:Kategoria:Gjeometrat|en|Category:Geometers|lt=Gjeometrat}}", 1)
