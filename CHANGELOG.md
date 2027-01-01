@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Lead image is kept when its template is missing** (`lead_image.add_missing_lead_image`): if a sidebar or infobox such as `{{General geometry}}` does not exist on sqwiki and the lead has no other image, its image and caption are written into the source lead and translated with it.
+
 ### Fixed
 - **Quote normalisation no longer breaks images and links** (`pipeline.normalize_double_quotes`): `«»„“”` inside file names, link targets, URLs and `{{ill}}` foreign titles are left as they are.
 - **No more "me nga" in `{{Dalloje}}` notes** (`layout_fixes.fix_dalloje_preposition`, translation instructions): the stray preposition is removed and the model is told to use the accusative.

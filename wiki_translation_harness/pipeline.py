@@ -39,6 +39,7 @@ from wiki_translation_harness.citation_language import (
 from wiki_translation_harness.report import build_attribution_block
 from wiki_translation_harness.live_validator import validate_wikitext_live
 from wiki_translation_harness.mediawiki import MediaWikiClient, MediaWikiClientPool
+from wiki_translation_harness.lead_image import add_missing_lead_image
 from wiki_translation_harness.layout_fixes import (
     blank_line_before_headings,
     fix_archive_dates,
@@ -1154,6 +1155,18 @@ async def _plan_article(
                     )
             except Exception as exc:
                 logger.warning("itwiki data-template expansion failed for %r: %s", item.title, exc)
+
+        # Written into the source so the caption is translated with the rest.
+        try:
+            wikitext, lead_image = await add_missing_lead_image(
+                source.wikitext, mw_pool.get(config.target_lang), mw_client
+            )
+            if lead_image:
+                source = source.model_copy(update={"wikitext": wikitext})
+                logger.info("Added lead image %r from a template missing on %s in %r",
+                            lead_image, config.target_lang, source.title)
+        except Exception as exc:
+            logger.warning("Lead image fix failed for %r: %s", item.title, exc)
 
         facts = VerifiedFacts()
         if wikidata_client is not None:

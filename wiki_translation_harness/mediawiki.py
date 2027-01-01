@@ -223,6 +223,32 @@ class MediaWikiClient:
                 results[title] = pages.get(name, False)
         return results
 
+    async def existing_files(self, names: list[str]) -> dict[str, bool]:
+        """File name (no namespace) -> whether this wiki can display it,
+        uploaded locally or shared from Commons. existing_pages() cannot tell:
+        a Commons file has no local page."""
+        results: dict[str, bool] = {}
+        for start in range(0, len(names), 50):
+            batch = names[start : start + 50]
+            params = {
+                "action": "query",
+                "titles": "|".join(f"File:{name}" for name in batch),
+                "prop": "imageinfo",
+                "format": "json",
+                "formatversion": "2",
+            }
+            resp = await asyncio.wait_for(
+                self._client.get(self.api_url, params=params), timeout=self._hard_timeout
+            )
+            resp.raise_for_status()
+            query = resp.json().get("query", {})
+            normalized = {m["from"]: m["to"] for m in query.get("normalized", [])}
+            found = {page["title"] for page in query.get("pages", []) if page.get("imagerepository")}
+            for name in batch:
+                title = f"File:{name}"
+                results[name] = normalized.get(title, title) in found
+        return results
+
     async def parse_wikitext(self, text: str, title: str = "API") -> dict:
         """Live-render wikitext via action=parse, for post-translation
         validation only (Lua/cite errors, missing templates, redlinks) —
