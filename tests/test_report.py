@@ -107,8 +107,8 @@ def test_attribution_block_matches_skill_worked_example():
     assert block == (
         "<!--\n"
         "NUK ËSHTË PJESË E ARTIKULLIT — mos e kopjo këtë bllok në faqen kryesore.\n\n"
-        "== Për faqen e diskutimit (Talk) ==\n"
-        "{{Përkthyer nga|en|Archimedes|28 korrik 2026|1366588187}}\n\n"
+        "== Përkthim ==\n"
+        "{{Përkthyer nga|en|Archimedes|28 korrik 2026|1366588187}} --~~~~\n\n"
         "== Përmbledhja e redaktimit ==\n"
         "Përkthyer nga anglishtja, sipas artikullit en:Archimedes, versioni i datës "
         "28 korrik 2026 (revizioni 1366588187)\n"
