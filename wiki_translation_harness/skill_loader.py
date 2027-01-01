@@ -80,6 +80,12 @@ code|exact source article title}}. Do not leave such list items bare or \
 merely italicized. In slash-separated aliases, link the main topic and \
 retain its translated synonyms in the display text.
 
+{{Distinguish}}/{{Dalloje}} rule: sqwiki prints "Mos të ngatërrohet me" \
+before the |text= value. Do not translate the English "Not to be confused \
+with" again, and never start the value with "me" or "nga". The first noun \
+phrase takes the accusative, including the visible label of its link, e.g. \
+{{Dalloje|text=[[Gjykata Penale Ndërkombëtare|Gjykatën Penale Ndërkombëtare]], e cila ...}}.
+
 Your whole response is inserted verbatim into the reassembled article, so \
 respond with the translated MediaWiki wikitext for this section and nothing \
 else.

@@ -4,9 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Lead image is kept when its template is missing** (`lead_image.add_missing_lead_image`): if a sidebar or infobox such as `{{General geometry}}` does not exist on sqwiki and the lead has no other image, its image and caption are written into the source lead and translated with it.
+
 ### Fixed
+- **Quote normalisation no longer breaks images and links** (`pipeline.normalize_double_quotes`): `«»„“”` inside file names, link targets, URLs and `{{ill}}` foreign titles are left as they are.
+- **No more "me nga" in `{{Dalloje}}` notes** (`layout_fixes.fix_dalloje_preposition`, translation instructions): the stray preposition is removed and the model is told to use the accusative.
 - **Category `{{ill}}` links show their label** (`layout_fixes.fix_ill_category_titles`): the local title gets a leading colon, so the article is no longer filed into a missing category.
 - **Hatnote `{{ill}}` targets are no longer shifted** (`hatnote_ill.add_ill_to_hatnotes`): source and translated hatnotes are paired only within matching sections, not by order across the article.
+
+### Changed
+- **Disambiguation links are removed from the output** (`layout_fixes.remove_disambiguation_links`): "other uses" hatnotes, `(kthjellim)` list lines and links.
 
 ## [0.5.0] - 2026-12-19
 

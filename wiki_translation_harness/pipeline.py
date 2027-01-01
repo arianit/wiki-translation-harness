@@ -39,6 +39,7 @@ from wiki_translation_harness.citation_language import (
 from wiki_translation_harness.report import build_attribution_block
 from wiki_translation_harness.live_validator import validate_wikitext_live
 from wiki_translation_harness.mediawiki import MediaWikiClient, MediaWikiClientPool
+from wiki_translation_harness.lead_image import add_missing_lead_image
 from wiki_translation_harness.layout_fixes import (
     blank_line_before_headings,
     fix_archive_dates,
@@ -51,9 +52,11 @@ from wiki_translation_harness.layout_fixes import (
     replace_templates_with_missing_helpers,
     restore_numeric_infobox_params,
     fix_cs1_agency,
+    fix_dalloje_preposition,
     fix_ill_category_titles,
     fix_wayback_urls,
     fix_ill_titles_with_equals,
+    remove_disambiguation_links,
     remove_project_furniture,
     remove_redirect_hatnotes,
     replace_missing_excerpts,
@@ -245,13 +248,34 @@ def normalize_quote_templates(text: str) -> str:
 
 _DOUBLE_QUOTE_VARIANTS_RE = re.compile("[«»„“”]")
 
+# Spans that identify a file or a page rather than being prose: changing a
+# character inside one breaks the image or the link.
+_QUOTE_IDENTIFIER_RE = re.compile(
+    # File names, with or without "File:" (gallery lines, infobox |image=).
+    r"[^|\[\]{}<>=\n]+\.(?:jpe?g|png|gif|svg|tiff?|webp|ogg|oga|ogv|opus|mp3|wav|flac"
+    r"|mid|webm|mp4|pdf|djvu|stl)\b"
+    r"|\[\[[^\[\]|\n]+"  # link target
+    r"|https?://[^\s|\[\]<>{}]+"
+    # {{ill}}: the foreign-language title that follows a language code.
+    r"|\{\{\s*ill\s*\|[^|{}]*\|\s*[a-z]{2,3}(?:-[a-z]+)*\s*\|[^|{}]*",
+    re.IGNORECASE,
+)
+
 
 def normalize_double_quotes(text: str) -> str:
     """sqwiki writes quotations with plain straight double quotes, as English
     does ("Djalli ideal"), never guillemets («Djalli ideal») or German-style
     („Djalli ideal“) marks. Single curly marks (‘ ’) are left alone: ’ is
-    also the apostrophe."""
-    return _DOUBLE_QUOTE_VARIANTS_RE.sub('"', text)
+    also the apostrophe. File names, link targets and URLs are left as they
+    are."""
+    parts: list[str] = []
+    end = 0
+    for match in _QUOTE_IDENTIFIER_RE.finditer(text):
+        parts.append(_DOUBLE_QUOTE_VARIANTS_RE.sub('"', text[end : match.start()]))
+        parts.append(match.group())
+        end = match.end()
+    parts.append(_DOUBLE_QUOTE_VARIANTS_RE.sub('"', text[end:]))
+    return "".join(parts)
 
 
 async def post_process_assembled(
@@ -446,6 +470,9 @@ async def post_process_assembled(
     text, ill_equals_fixed = fix_ill_titles_with_equals(text)
     if ill_equals_fixed:
         logger.info("Numbered %d malformed {{ill}} call(s) with equals signs in %r", ill_equals_fixed, source_title)
+    text, dalloje_prepositions = fix_dalloje_preposition(text)
+    if dalloje_prepositions:
+        logger.info("Removed a stray preposition from %d {{Dalloje}} note(s) in %r", dalloje_prepositions, source_title)
     text, ill_categories = fix_ill_category_titles(text)
     if ill_categories:
         logger.info("Added a leading colon to %d {{ill}} category link(s) in %r", ill_categories, source_title)
@@ -507,6 +534,9 @@ async def post_process_assembled(
             project_furniture,
             source_title,
         )
+    text, dab_links = remove_disambiguation_links(text)
+    if dab_links:
+        logger.info("Removed %d disambiguation hatnote(s)/link(s) from %r", dab_links, source_title)
     text, ages = expand_age_templates(text)
     if ages:
         logger.info("Expanded %d {{Age in years and days}} call(s) in %r", ages, source_title)
@@ -1125,6 +1155,18 @@ async def _plan_article(
                     )
             except Exception as exc:
                 logger.warning("itwiki data-template expansion failed for %r: %s", item.title, exc)
+
+        # Written into the source so the caption is translated with the rest.
+        try:
+            wikitext, lead_image = await add_missing_lead_image(
+                source.wikitext, mw_pool.get(config.target_lang), mw_client
+            )
+            if lead_image:
+                source = source.model_copy(update={"wikitext": wikitext})
+                logger.info("Added lead image %r from a template missing on %s in %r",
+                            lead_image, config.target_lang, source.title)
+        except Exception as exc:
+            logger.warning("Lead image fix failed for %r: %s", item.title, exc)
 
         facts = VerifiedFacts()
         if wikidata_client is not None:
