@@ -171,6 +171,18 @@ def fix_ill_category_titles(text: str) -> tuple[str, int]:
     return _ILL_CATEGORY_RE.subn(repl, text)
 
 
+_DALLOJE_PREPOSITION_RE = re.compile(
+    r"(\{\{\s*(?:dalloje|distinguish)\s*\|\s*text\s*=\s*)(?:me\s+|nga\s+)+", re.IGNORECASE
+)
+
+
+def fix_dalloje_preposition(text: str) -> tuple[str, int]:
+    """`{{Dalloje|text=nga X}}` -> `{{Dalloje|text=X}}`. The template already
+    prints "Mos të ngatërrohet me", so the result read "me nga X". The case of
+    X is left to the translation prompt."""
+    return _DALLOJE_PREPOSITION_RE.subn(r"\1", text)
+
+
 def blank_line_before_headings(text: str) -> tuple[str, int]:
     """Insert an empty line before a heading whose previous line is neither
     blank nor itself a heading. Skips <!-- comments --> and <pre>/<nowiki>."""

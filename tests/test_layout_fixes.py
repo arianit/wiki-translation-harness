@@ -11,6 +11,7 @@ from wiki_translation_harness.layout_fixes import (
     replace_templates_with_missing_helpers,
     restore_numeric_infobox_params,
     replace_missing_excerpts,
+    fix_dalloje_preposition,
     fix_ill_category_titles,
     unnest_ill_in_wikilinks,
 )
@@ -321,3 +322,9 @@ def test_fix_ill_category_titles():
     out, n = fix_ill_category_titles("{{ill|Category:A|en|Category:A|lt=B}}")
     assert (out, n) == ("{{ill|:Kategoria:A|en|Category:A|lt=B}}", 1)
     assert fix_ill_category_titles(out) == (out, 0)
+
+
+def test_fix_dalloje_preposition():
+    out, n = fix_dalloje_preposition("{{Dalloje|text=nga [[Gjykata]], e cila}}")
+    assert (out, n) == ("{{Dalloje|text=[[Gjykata]], e cila}}", 1)
+    assert fix_dalloje_preposition("{{Dalloje|text=[[Ngaqë]]}}") == ("{{Dalloje|text=[[Ngaqë]]}}", 0)

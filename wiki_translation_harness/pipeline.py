@@ -51,6 +51,7 @@ from wiki_translation_harness.layout_fixes import (
     replace_templates_with_missing_helpers,
     restore_numeric_infobox_params,
     fix_cs1_agency,
+    fix_dalloje_preposition,
     fix_ill_category_titles,
     fix_wayback_urls,
     fix_ill_titles_with_equals,
@@ -446,6 +447,9 @@ async def post_process_assembled(
     text, ill_equals_fixed = fix_ill_titles_with_equals(text)
     if ill_equals_fixed:
         logger.info("Numbered %d malformed {{ill}} call(s) with equals signs in %r", ill_equals_fixed, source_title)
+    text, dalloje_prepositions = fix_dalloje_preposition(text)
+    if dalloje_prepositions:
+        logger.info("Removed a stray preposition from %d {{Dalloje}} note(s) in %r", dalloje_prepositions, source_title)
     text, ill_categories = fix_ill_category_titles(text)
     if ill_categories:
         logger.info("Added a leading colon to %d {{ill}} category link(s) in %r", ill_categories, source_title)
